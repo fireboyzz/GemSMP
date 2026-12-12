@@ -18,6 +18,7 @@ import org.bukkit.damage.DamageType;
 import org.bukkit.entity.*;
 import org.bukkit.event.*;
 import org.bukkit.event.block.BlockBreakEvent;
+import org.bukkit.event.block.BlockExplodeEvent;
 import org.bukkit.event.block.BlockPlaceEvent;
 import org.bukkit.event.entity.*;
 import org.bukkit.event.player.*;
@@ -43,8 +44,8 @@ import java.text.SimpleDateFormat;
 import java.time.Duration;
 import java.util.*;
 import java.util.Date;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
@@ -57,13 +58,15 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
     private final Map<UUID, ShieldState> shields = new ConcurrentHashMap<>();
     private final Map<UUID, UltimateState> ultimates = new ConcurrentHashMap<>();
     private final Map<UUID, Long> bloomHealExpiry = new ConcurrentHashMap<>();
-    private final Set<Block> temporaryBlocks = ConcurrentHashMap.newKeySet();
+    private final Map<BlockKey, Material> temporaryBlocks = new ConcurrentHashMap<>();
 
     private final Map<UUID, Long> lastCombatAt = new ConcurrentHashMap<>();
     private final Map<UUID, Long> voltProcCooldown = new ConcurrentHashMap<>();
     private final Map<UUID, Long> netRateLimit = new ConcurrentHashMap<>();
     private final Set<UUID> hudDirty = ConcurrentHashMap.newKeySet();
     private final Map<UUID, String> lastHud = new ConcurrentHashMap<>();
+    private final Set<UUID> venomApplying = ConcurrentHashMap.newKeySet();
+    private final Set<UUID> reflectGuard = ConcurrentHashMap.newKeySet();
 
     private final Set<String> placedBlockCoords = Collections.synchronizedSet(new LinkedHashSet<>());
     private final Set<UUID> rewardedMobs = Collections.synchronizedSet(new LinkedHashSet<>());
@@ -84,6 +87,8 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
     private NamespacedKey speedModifierKey;
     private NamespacedKey kbModifierKey;
 
+    private final Object dbLock = new Object();
+    private ExecutorService dbExecutor;
     private File dbFile;
     private File backupDir;
     private Connection dbConnection;
@@ -100,9 +105,15 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
 
         this.speedModifierKey = new NamespacedKey(this, "gem_passive_speed");
         this.kbModifierKey = new NamespacedKey(this, "gem_passive_kb");
+        this.dbExecutor = Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "GemSMP-DB");
+            t.setDaemon(true);
+            return t;
+        });
 
         if (!initDatabase()) {
             getLogger().severe("Failed to initialize SQLite database. Disabling GemSMP.");
+            shutdownExecutor();
             getServer().getPluginManager().disablePlugin(this);
             return;
         }
@@ -123,11 +134,13 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
         }
 
         startRepeatingTasks();
-        getLogger().info("GemSMP enabled (All-in-One Paper 26.3 edition, 20 gems / 120 powers).");
+        getLogger().info("GemSMP v2.0 enabled (Java 25 / Paper 26.3, 20 gems / 120 powers).");
     }
 
     @Override
     public void onDisable() {
+        Bukkit.getScheduler().cancelTasks(this);
+
         String channel = getConfig().getString("network.channel", "gemsmp:ability");
         getServer().getMessenger().unregisterIncomingPluginChannel(this, channel, this);
 
@@ -137,9 +150,23 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
         }
 
         saveAllSync();
+        shutdownExecutor();
         closeDatabase();
         playerCache.clear();
-        getLogger().info("GemSMP disabled cleanly.");
+        getLogger().info("GemSMP v2.0 disabled cleanly.");
+    }
+
+    private void shutdownExecutor() {
+        if (dbExecutor == null) return;
+        dbExecutor.shutdown();
+        try {
+            if (!dbExecutor.awaitTermination(5, TimeUnit.SECONDS)) {
+                dbExecutor.shutdownNow();
+            }
+        } catch (InterruptedException e) {
+            dbExecutor.shutdownNow();
+            Thread.currentThread().interrupt();
+        }
     }
 
     private void setupDefaults() {
@@ -199,7 +226,7 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
         PluginCommand adminCmd = getCommand("gemadmin");
         if (adminCmd != null) {
             adminCmd.setExecutor(gemHandler);
-            adminCmd.setTabCompleter(gemHandler);
+            adminCmd.setTabCompleter(adminCmd != null ? gemHandler : null);
         }
     }
 
@@ -209,83 +236,112 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
         long hudTicks = Math.max(5L, getConfig().getLong("hud.update-interval-ticks", 10L));
         Bukkit.getScheduler().runTaskTimer(this, this::tickHud, hudTicks, hudTicks);
 
-        Bukkit.getScheduler().runTaskTimerAsynchronously(this, this::saveAllSync, 20L * 60, 20L * 60);
+        // Snapshot on main thread, write off-thread on dbExecutor
+        Bukkit.getScheduler().runTaskTimer(this, this::flushDirtySnapshotsAsync, 20L * 60, 20L * 60);
 
         long backupMins = Math.max(5L, getConfig().getLong("storage.backup-interval-minutes", 30));
-        Bukkit.getScheduler().runTaskTimerAsynchronously(this, this::backupDatabase, 20L * 60 * backupMins, 20L * 60 * backupMins);
+        Bukkit.getScheduler().runTaskTimer(this, () -> {
+            if (dbExecutor != null && !dbExecutor.isShutdown()) {
+                dbExecutor.execute(this::backupDatabase);
+            }
+        }, 20L * 60 * backupMins, 20L * 60 * backupMins);
     }
-
     // ==================== SQLITE STORAGE ====================
 
+    private static final String UPSERT_SQL = """
+        INSERT INTO gem_players (uuid, username, gem, level, total_xp, cooldowns, first_join_complete, last_saved)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(uuid) DO UPDATE SET
+            username = excluded.username,
+            gem = excluded.gem,
+            level = excluded.level,
+            total_xp = excluded.total_xp,
+            cooldowns = excluded.cooldowns,
+            first_join_complete = excluded.first_join_complete,
+            last_saved = excluded.last_saved
+    """;
+
     private boolean initDatabase() {
-        try {
-            File storageDir = new File(getDataFolder(), "storage");
-            if (!storageDir.exists() && !storageDir.mkdirs()) return false;
-            this.backupDir = new File(getDataFolder(), "backups");
-            if (!backupDir.exists()) backupDir.mkdirs();
-
-            this.dbFile = new File(storageDir, "players.db");
+        synchronized (dbLock) {
             try {
-                Class.forName("org.sqlite.JDBC");
-            } catch (ClassNotFoundException ignored) {}
+                File storageDir = new File(getDataFolder(), "storage");
+                if (!storageDir.exists() && !storageDir.mkdirs()) return false;
+                this.backupDir = new File(getDataFolder(), "backups");
+                if (!backupDir.exists() && !backupDir.mkdirs()) return false;
 
-            this.dbConnection = DriverManager.getConnection("jdbc:sqlite:" + dbFile.getAbsolutePath());
-            try (Statement st = dbConnection.createStatement()) {
-                st.execute("""
-                    CREATE TABLE IF NOT EXISTS gem_players (
-                        uuid TEXT PRIMARY KEY,
-                        username TEXT NOT NULL,
-                        gem TEXT,
-                        level INTEGER NOT NULL DEFAULT 1,
-                        total_xp INTEGER NOT NULL DEFAULT 0,
-                        cooldowns TEXT NOT NULL DEFAULT '',
-                        first_join_complete INTEGER NOT NULL DEFAULT 0,
-                        last_saved INTEGER NOT NULL DEFAULT 0
-                    )
-                """);
-                st.execute("CREATE INDEX IF NOT EXISTS idx_gem_players_name ON gem_players(username)");
+                this.dbFile = new File(storageDir, "players.db");
+                try {
+                    Class.forName("org.sqlite.JDBC");
+                } catch (ClassNotFoundException e) {
+                    getLogger().severe("Missing SQLite JDBC driver (org.sqlite.JDBC). Shade sqlite-jdbc or add it to plugin.yml libraries.");
+                    return false;
+                }
+
+                this.dbConnection = DriverManager.getConnection("jdbc:sqlite:" + dbFile.getAbsolutePath());
+                try (Statement st = dbConnection.createStatement()) {
+                    st.execute("PRAGMA journal_mode=WAL");
+                    st.execute("PRAGMA synchronous=NORMAL");
+                    st.execute("PRAGMA busy_timeout=5000");
+                    st.execute("""
+                        CREATE TABLE IF NOT EXISTS gem_players (
+                            uuid TEXT PRIMARY KEY,
+                            username TEXT NOT NULL,
+                            gem TEXT,
+                            level INTEGER NOT NULL DEFAULT 1,
+                            total_xp INTEGER NOT NULL DEFAULT 0,
+                            cooldowns TEXT NOT NULL DEFAULT '',
+                            first_join_complete INTEGER NOT NULL DEFAULT 0,
+                            last_saved INTEGER NOT NULL DEFAULT 0
+                        )
+                    """);
+                    st.execute("CREATE INDEX IF NOT EXISTS idx_gem_players_name ON gem_players(username)");
+                }
+                return true;
+            } catch (SQLException e) {
+                getLogger().severe("SQLite error: " + e.getMessage());
+                return false;
             }
-            return true;
-        } catch (SQLException e) {
-            getLogger().severe("SQLite error: " + e.getMessage());
-            return false;
         }
     }
 
-    private synchronized PlayerGemData loadPlayer(UUID uuid) {
-        if (dbConnection == null) return null;
-        try (PreparedStatement ps = dbConnection.prepareStatement(
-            "SELECT uuid, username, gem, level, total_xp, cooldowns, first_join_complete, last_saved FROM gem_players WHERE uuid = ?")) {
-            ps.setString(1, uuid.toString());
-            try (ResultSet rs = ps.executeQuery()) {
-                return rs.next() ? mapRow(rs) : null;
+    private PlayerGemData loadPlayer(UUID uuid) {
+        synchronized (dbLock) {
+            if (dbConnection == null) return null;
+            try (PreparedStatement ps = dbConnection.prepareStatement(
+                "SELECT uuid, username, gem, level, total_xp, cooldowns, first_join_complete, last_saved FROM gem_players WHERE uuid = ?")) {
+                ps.setString(1, uuid.toString());
+                try (ResultSet rs = ps.executeQuery()) {
+                    return rs.next() ? mapRow(rs) : null;
+                }
+            } catch (SQLException e) {
+                getLogger().severe("Load failed for " + uuid + ": " + e.getMessage());
+                return null;
             }
-        } catch (SQLException e) {
-            getLogger().severe("Load failed for " + uuid + ": " + e.getMessage());
-            return null;
         }
     }
 
-    private synchronized PlayerGemData loadByUsername(String name) {
-        if (dbConnection == null) return null;
-        try (PreparedStatement ps = dbConnection.prepareStatement(
-            "SELECT uuid, username, gem, level, total_xp, cooldowns, first_join_complete, last_saved FROM gem_players WHERE LOWER(username) = LOWER(?) LIMIT 1")) {
-            ps.setString(1, name);
-            try (ResultSet rs = ps.executeQuery()) {
-                return rs.next() ? mapRow(rs) : null;
+    private PlayerGemData loadByUsername(String name) {
+        synchronized (dbLock) {
+            if (dbConnection == null) return null;
+            try (PreparedStatement ps = dbConnection.prepareStatement(
+                "SELECT uuid, username, gem, level, total_xp, cooldowns, first_join_complete, last_saved FROM gem_players WHERE LOWER(username) = LOWER(?) LIMIT 1")) {
+                ps.setString(1, name);
+                try (ResultSet rs = ps.executeQuery()) {
+                    return rs.next() ? mapRow(rs) : null;
+                }
+            } catch (SQLException e) {
+                getLogger().severe("Load failed for " + name + ": " + e.getMessage());
+                return null;
             }
-        } catch (SQLException e) {
-            getLogger().severe("Load failed for " + name + ": " + e.getMessage());
-            return null;
         }
     }
 
-    private synchronized PlayerGemData loadOrCreatePlayer(UUID uuid, String username) {
+    private PlayerGemData loadOrCreatePlayer(UUID uuid, String username) {
         PlayerGemData existing = loadPlayer(uuid);
         if (existing != null) {
             if (!existing.username.equals(username)) {
                 existing.username = username;
-                existing.dirty = true;
+                existing.markDirty();
             }
             return existing;
         }
@@ -293,72 +349,124 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
             ? GemType.values()[ThreadLocalRandom.current().nextInt(GemType.values().length)]
             : null;
         PlayerGemData created = new PlayerGemData(uuid, username, gem, 1, 0L, new HashMap<>(), false);
-        created.dirty = true;
-        saveSync(created);
+        created.markDirty();
+        saveSnapshotsSync(List.of(created.snapshot(this)));
         return created;
     }
 
-    private synchronized void saveSync(PlayerGemData data) {
-        if (dbConnection == null || data == null) return;
-        String sql = """
-            INSERT INTO gem_players (uuid, username, gem, level, total_xp, cooldowns, first_join_complete, last_saved)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(uuid) DO UPDATE SET
-                username = excluded.username,
-                gem = excluded.gem,
-                level = excluded.level,
-                total_xp = excluded.total_xp,
-                cooldowns = excluded.cooldowns,
-                first_join_complete = excluded.first_join_complete,
-                last_saved = excluded.last_saved
-        """;
-        try (PreparedStatement ps = dbConnection.prepareStatement(sql)) {
-            ps.setString(1, data.uuid.toString());
-            ps.setString(2, data.username);
-            ps.setString(3, data.gem == null ? null : data.gem.name());
-            ps.setInt(4, data.level);
-            ps.setLong(5, data.totalXp);
-            ps.setString(6, serializeCooldowns(data.cooldowns));
-            ps.setInt(7, data.firstJoinComplete ? 1 : 0);
-            ps.setLong(8, System.currentTimeMillis());
-            ps.executeUpdate();
-            data.dirty = false;
-        } catch (SQLException e) {
-            getLogger().severe("Save failed for " + data.uuid + ": " + e.getMessage());
+    private void bindSnapshot(PreparedStatement ps, PlayerSnapshot snap) throws SQLException {
+        ps.setString(1, snap.uuid().toString());
+        ps.setString(2, snap.username());
+        ps.setString(3, snap.gemName());
+        ps.setInt(4, snap.level());
+        ps.setLong(5, snap.totalXp());
+        ps.setString(6, snap.cooldowns());
+        ps.setInt(7, snap.firstJoinComplete() ? 1 : 0);
+        ps.setLong(8, System.currentTimeMillis());
+    }
+
+    private void saveSnapshotsSync(List<PlayerSnapshot> snaps) {
+        if (snaps == null || snaps.isEmpty()) return;
+        synchronized (dbLock) {
+            if (dbConnection == null) return;
+            boolean prevAuto = true;
+            try {
+                prevAuto = dbConnection.getAutoCommit();
+                dbConnection.setAutoCommit(false);
+                try (PreparedStatement ps = dbConnection.prepareStatement(UPSERT_SQL)) {
+                    for (PlayerSnapshot snap : snaps) {
+                        bindSnapshot(ps, snap);
+                        ps.addBatch();
+                    }
+                    ps.executeBatch();
+                }
+                dbConnection.commit();
+                for (PlayerSnapshot snap : snaps) {
+                    if (snap.source() != null) snap.source().markSaved(snap.seq());
+                }
+            } catch (SQLException e) {
+                try { dbConnection.rollback(); } catch (SQLException ignored) {}
+                getLogger().severe("Save failed: " + e.getMessage());
+            } finally {
+                try { dbConnection.setAutoCommit(prevAuto); } catch (SQLException ignored) {}
+            }
         }
     }
 
     private void saveAsync(PlayerGemData data) {
         if (data == null) return;
-        Bukkit.getScheduler().runTaskAsynchronously(this, () -> saveSync(data));
+        PlayerSnapshot snap = data.snapshot(this);
+        if (dbExecutor != null && !dbExecutor.isShutdown()) {
+            dbExecutor.execute(() -> saveSnapshotsSync(List.of(snap)));
+        } else {
+            saveSnapshotsSync(List.of(snap));
+        }
     }
 
-    private synchronized void saveAllSync() {
+    private void flushDirtySnapshotsAsync() {
+        List<PlayerSnapshot> batch = new ArrayList<>();
         for (PlayerGemData data : playerCache.values()) {
-            if (data.dirty) saveSync(data);
+            if (data.isDirty()) batch.add(data.snapshot(this));
+        }
+        if (batch.isEmpty()) return;
+        if (dbExecutor != null && !dbExecutor.isShutdown()) {
+            dbExecutor.execute(() -> saveSnapshotsSync(batch));
+        } else {
+            saveSnapshotsSync(batch);
         }
     }
 
-    private synchronized void backupDatabase() {
-        if (dbFile == null || !dbFile.exists()) return;
-        try {
-            String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss").format(new Date());
-            Files.copy(dbFile.toPath(), new File(backupDir, "players-" + stamp + ".db").toPath(), StandardCopyOption.REPLACE_EXISTING);
-            int max = Math.max(1, getConfig().getInt("storage.max-backups", 10));
-            File[] files = backupDir.listFiles((d, n) -> n.endsWith(".db"));
-            if (files != null && files.length > max) {
-                Arrays.sort(files, Comparator.comparingLong(File::lastModified));
-                for (int i = 0; i < files.length - max; i++) files[i].delete();
+    private void saveAllSync() {
+        List<PlayerSnapshot> batch = new ArrayList<>();
+        for (PlayerGemData data : playerCache.values()) {
+            if (data.isDirty()) batch.add(data.snapshot(this));
+        }
+        saveSnapshotsSync(batch);
+    }
+
+    private void backupDatabase() {
+        if (dbFile == null || backupDir == null || !dbFile.exists()) return;
+        String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss-SSS").format(new Date());
+        File dest = new File(backupDir, "players-" + stamp + ".db");
+
+        synchronized (dbLock) {
+            if (dbConnection == null) return;
+            if (dest.exists()) dest.delete();
+            String escaped = dest.getAbsolutePath().replace("'", "''");
+            try (Statement st = dbConnection.createStatement()) {
+                st.execute("VACUUM INTO '" + escaped + "'");
+            } catch (SQLException vacuumErr) {
+                try (Statement st = dbConnection.createStatement()) {
+                    st.execute("PRAGMA wal_checkpoint(TRUNCATE)");
+                } catch (SQLException ignored) {}
+                try {
+                    Files.copy(dbFile.toPath(), dest.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                } catch (IOException ioErr) {
+                    getLogger().warning("Backup failed: " + ioErr.getMessage());
+                    return;
+                }
             }
-        } catch (IOException e) {
-            getLogger().warning("Backup failed: " + e.getMessage());
+        }
+
+        int max = Math.max(1, getConfig().getInt("storage.max-backups", 10));
+        File[] files = backupDir.listFiles((d, n) -> n.endsWith(".db"));
+        if (files != null && files.length > max) {
+            Arrays.sort(files, Comparator.comparingLong(File::lastModified));
+            for (int i = 0; i < files.length - max; i++) {
+                files[i].delete();
+            }
         }
     }
 
-    private synchronized void closeDatabase() {
-        try {
-            if (dbConnection != null && !dbConnection.isClosed()) dbConnection.close();
-        } catch (SQLException ignored) {}
+    private void closeDatabase() {
+        synchronized (dbLock) {
+            try {
+                if (dbConnection != null && !dbConnection.isClosed()) {
+                    dbConnection.close();
+                }
+            } catch (SQLException ignored) {}
+            dbConnection = null;
+        }
     }
 
     private PlayerGemData mapRow(ResultSet rs) throws SQLException {
@@ -429,7 +537,7 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
 
         int oldLevel = data.level;
         data.totalXp += amount;
-        data.dirty = true;
+        data.markDirty();
 
         int newLevel = calculateLevel(data.totalXp);
         if (newLevel > oldLevel) {
@@ -468,7 +576,7 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
             secs *= 0.95;
         }
         data.cooldowns.put(slot, System.currentTimeMillis() + Math.round(secs * 1000.0));
-        data.dirty = true;
+        data.markDirty();
         hudDirty.add(p.getUniqueId());
     }
 
@@ -523,7 +631,9 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
         String raw = sb.toString();
         String prev = lastHud.put(p.getUniqueId(), raw);
         boolean activeCd = false;
-        for (int i = 1; i <= 5; i++) if (getRemainingCooldown(data, i) > 0) activeCd = true;
+        for (int i = 1; i <= 5; i++) {
+            if (getRemainingCooldown(data, i) > 0) { activeCd = true; break; }
+        }
         if (!raw.equals(prev) || activeCd) {
             p.sendActionBar(MINI.deserialize(raw));
         }
@@ -575,6 +685,7 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
 
     @Override
     public void onPluginMessageReceived(@NotNull String channel, @NotNull Player player, byte @NotNull [] message) {
+        if (!getConfig().getBoolean("enabled", true)) return;
         if (!channel.equals(getConfig().getString("network.channel", "gemsmp:ability"))) return;
         if (message.length < 2) return;
 
@@ -603,12 +714,23 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
         if (data == null || data.gem == null) return;
         switch (data.gem) {
             case TIDE -> p.addPotionEffect(new PotionEffect(PotionEffectType.WATER_BREATHING, 220, 0, true, false));
-            case AQUA -> p.addPotionEffect(new PotionEffect(PotionEffectType.DOLPHINS_GRACE, 120, 0, true, false));
+            case AQUA -> {
+                if (p.isInWater()) {
+                    p.addPotionEffect(new PotionEffect(PotionEffectType.DOLPHINS_GRACE, 120, 0, true, false));
+                }
+            }
             case METAL -> {
                 AttributeInstance kb = p.getAttribute(Attribute.KNOCKBACK_RESISTANCE);
                 if (kb != null) {
                     kb.addTransientModifier(new AttributeModifier(kbModifierKey, 0.45, AttributeModifier.Operation.ADD_NUMBER));
                 }
+            }
+            case SHADOW -> setDynamicSpeed(p, p.getLocation().getBlock().getLightLevel() <= 7 ? 0.10 : 0.0);
+            case SOLAR -> setDynamicSpeed(p, isDaytime(p.getWorld()) ? 0.05 : 0.0);
+            case LUNAR -> setDynamicSpeed(p, !isDaytime(p.getWorld()) ? 0.05 : 0.0);
+            case NATURE -> {
+                String n = p.getLocation().clone().add(0, -1, 0).getBlock().getType().name();
+                setDynamicSpeed(p, (n.contains("GRASS") || n.contains("DIRT") || n.contains("LEAVES") || n.contains("MOSS")) ? 0.08 : 0.0);
             }
             default -> {}
         }
@@ -624,6 +746,7 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
     private void tickPassives() {
         long now = System.currentTimeMillis();
         for (Player p : Bukkit.getOnlinePlayers()) {
+            if (p.isDead() || p.getGameMode() == GameMode.SPECTATOR) continue;
             PlayerGemData data = playerCache.get(p.getUniqueId());
             if (data == null || data.gem == null) continue;
             switch (data.gem) {
@@ -634,9 +757,7 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                 case BLOOM -> {
                     Long hit = lastCombatAt.get(p.getUniqueId());
                     if (hit == null || (now - hit) > 6000L) {
-                        var maxA = p.getAttribute(Attribute.MAX_HEALTH);
-                        double maxHp = maxA != null ? maxA.getValue() : 20.0;
-                        if (!p.isDead() && p.getHealth() < maxHp) p.setHealth(Math.min(maxHp, p.getHealth() + 1.0));
+                        healEntity(p, 1.0);
                     }
                 }
                 case SHADOW -> setDynamicSpeed(p, p.getLocation().getBlock().getLightLevel() <= 7 ? 0.10 : 0.0);
@@ -648,13 +769,16 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                 }
                 case PRISM, STORM -> {
                     for (Entity e : p.getNearbyEntities(18, 18, 18)) {
-                        if (e instanceof Monster m) m.addPotionEffect(new PotionEffect(PotionEffectType.GLOWING, 45, 0, true, false));
+                        if (e instanceof Monster m && !m.isDead()) {
+                            m.addPotionEffect(new PotionEffect(PotionEffectType.GLOWING, 45, 0, true, false));
+                        }
                     }
                 }
                 case SPIRIT -> {
                     if (!isInsideSpawnProtection(p.getLocation())) {
                         for (Entity e : p.getNearbyEntities(18, 18, 18)) {
-                            if (e instanceof Player o && !o.getUniqueId().equals(p.getUniqueId())) {
+                            if (e instanceof Player o && !o.getUniqueId().equals(p.getUniqueId())
+                                && o.getGameMode() != GameMode.SPECTATOR && !o.isDead()) {
                                 o.addPotionEffect(new PotionEffect(PotionEffectType.GLOWING, 35, 0, true, false));
                             }
                         }
@@ -662,7 +786,9 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                 }
                 case ECHO -> {
                     for (Entity e : p.getNearbyEntities(12, 12, 12)) {
-                        if (e instanceof LivingEntity l && !l.getUniqueId().equals(p.getUniqueId()) && l.getVelocity().lengthSquared() > 0.01) {
+                        if (e instanceof LivingEntity l && !(l instanceof ArmorStand)
+                            && !l.getUniqueId().equals(p.getUniqueId()) && !l.isDead()
+                            && l.getVelocity().lengthSquared() > 0.01) {
                             l.addPotionEffect(new PotionEffect(PotionEffectType.GLOWING, 30, 0, true, false));
                         }
                     }
@@ -679,10 +805,11 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
         if (scalar > 0.0) {
             sp.addTransientModifier(new AttributeModifier(speedModifierKey, scalar, AttributeModifier.Operation.MULTIPLY_SCALAR_1));
         }
-                 }
+    }
 // ==================== ABILITY VALIDATION & EXECUTION (ALL 100 ACTIVE POWERS) ====================
 
     private void tryCast(Player p, int slot) {
+        if (!getConfig().getBoolean("enabled", true)) return;
         if (p.isDead() || p.getGameMode() == GameMode.SPECTATOR) {
             p.sendMessage(MINI.deserialize("<gold>[GemSMP]</gold> <red>You cannot use abilities right now.</red>"));
             return;
@@ -728,7 +855,10 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                         p.playSound(p.getLocation(), Sound.ENTITY_BLAZE_SHOOT, 1f, 1.2f);
                         launchProj(p, Particle.FLAME, dust, 1.3, range, 1.2, (loc, t) -> {
                             loc.getWorld().spawnParticle(Particle.FLAME, loc, 16, 0.3, 0.3, 0.3, 0.05);
-                            if (t != null) { damageTarget(p, t, projDmg); t.setFireTicks(Math.max(t.getFireTicks(), 80)); }
+                            if (t != null) {
+                                damageTarget(p, t, projDmg);
+                                t.setFireTicks(Math.max(t.getFireTicks(), 80));
+                            }
                         });
                     }
                     case 2 -> {
@@ -750,7 +880,7 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                         for (LivingEntity e : nearbyTargets(p, p.getLocation(), radius)) {
                             damageTarget(p, e, areaDmg);
                             e.setFireTicks(Math.max(e.getFireTicks(), 100));
-                            e.setVelocity(e.getLocation().toVector().subtract(p.getLocation().toVector()).normalize().multiply(0.8).setY(0.35));
+                            e.setVelocity(safeDirBetween(p.getLocation(), e.getLocation()).multiply(0.8).setY(0.35));
                         }
                     }
                     case 5 -> {
@@ -762,7 +892,10 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                         p.addPotionEffect(new PotionEffect(PotionEffectType.JUMP_BOOST, ticks, 1));
                         launchProj(p, Particle.FLAME, dust, 1.4, range, 1.5, (loc, t) -> {
                             loc.getWorld().spawnParticle(Particle.EXPLOSION, loc, 3, 0.5, 0.5, 0.5, 0);
-                            for (LivingEntity e : nearbyTargets(p, loc, 4.5)) { damageTarget(p, e, ultDmg); e.setFireTicks(Math.max(e.getFireTicks(), 120)); }
+                            for (LivingEntity e : nearbyTargets(p, loc, 4.5)) {
+                                damageTarget(p, e, ultDmg);
+                                e.setFireTicks(Math.max(e.getFireTicks(), 120));
+                            }
                         });
                     }
                 }
@@ -774,7 +907,10 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                         p.playSound(p.getLocation(), Sound.ENTITY_PLAYER_SPLASH, 1f, 1.2f);
                         launchProj(p, Particle.SPLASH, dust, 1.25, range, 1.2, (loc, t) -> {
                             loc.getWorld().spawnParticle(Particle.BUBBLE_POP, loc, 18, 0.4, 0.4, 0.4, 0.1);
-                            if (t != null) { damageTarget(p, t, projDmg * m); t.setVelocity(t.getVelocity().add(loc.getDirection().setY(0.3).normalize().multiply(1.1))); }
+                            if (t != null) {
+                                damageTarget(p, t, projDmg * m);
+                                t.setVelocity(t.getVelocity().add(loc.getDirection().setY(0.3).normalize().multiply(1.1)));
+                            }
                         });
                     }
                     case 2 -> {
@@ -789,16 +925,25 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                     }
                     case 4 -> {
                         p.playSound(p.getLocation(), Sound.ENTITY_DROWNED_SWIM, 1f, 0.8f);
-                        Vector dir = p.getLocation().getDirection().setY(0).normalize();
+                        Vector dir = safeHorizDir(p);
                         Vector side = new Vector(-dir.getZ(), 0, dir.getX());
                         Location origin = p.getLocation().clone().add(dir.clone().multiply(1.5));
                         new BukkitRunnable() {
                             int step = 0;
                             @Override public void run() {
-                                if (step >= 12 || !p.isOnline()) { cancel(); return; }
+                                if (step >= 12 || !p.isOnline() || p.isDead() || !p.getWorld().equals(origin.getWorld())) {
+                                    cancel();
+                                    return;
+                                }
                                 Location c = origin.clone().add(dir.clone().multiply(step * 1.1));
-                                for (double w = -3; w <= 3; w += 1) c.clone().add(side.clone().multiply(w)).getWorld().spawnParticle(Particle.SPLASH, c.clone().add(side.clone().multiply(w)).add(0, 0.8, 0), 8, 0.2, 0.5, 0.2, 0.05);
-                                for (LivingEntity e : nearbyTargets(p, c, 3.2)) { damageTarget(p, e, areaDmg * 0.6 * m); e.setVelocity(dir.clone().multiply(0.9).setY(0.3)); }
+                                for (double w = -3; w <= 3; w += 1) {
+                                    Location pt = c.clone().add(side.clone().multiply(w)).add(0, 0.8, 0);
+                                    pt.getWorld().spawnParticle(Particle.SPLASH, pt, 8, 0.2, 0.5, 0.2, 0.05);
+                                }
+                                for (LivingEntity e : nearbyTargets(p, c, 3.2)) {
+                                    damageTarget(p, e, areaDmg * 0.6 * m);
+                                    e.setVelocity(dir.clone().multiply(0.9).setY(0.3));
+                                }
                                 step++;
                             }
                         }.runTaskTimer(this, 0L, 2L);
@@ -822,7 +967,10 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                         Vector look = p.getLocation().getDirection().normalize();
                         Location front = p.getEyeLocation().add(look.clone().multiply(2.0));
                         front.getWorld().spawnParticle(Particle.CLOUD, front, 20, 1.2, 0.7, 1.2, 0.08);
-                        for (LivingEntity e : nearbyTargets(p, front, 4.5)) { damageTarget(p, e, projDmg * 0.85 * m); e.setVelocity(look.clone().multiply(1.3).setY(0.45)); }
+                        for (LivingEntity e : nearbyTargets(p, front, 4.5)) {
+                            damageTarget(p, e, projDmg * 0.85 * m);
+                            e.setVelocity(look.clone().multiply(1.3).setY(0.45));
+                        }
                     }
                     case 2 -> {
                         p.playSound(p.getLocation(), Sound.ENTITY_ENDER_DRAGON_FLAP, 0.8f, 1.5f);
@@ -835,18 +983,21 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                     }
                     case 4 -> {
                         p.playSound(p.getLocation(), Sound.ENTITY_PHANTOM_SWOOP, 1f, 1.2f);
-                        Vector dir = p.getLocation().getDirection().setY(0).normalize();
+                        Vector dir = safeHorizDir(p);
                         Location pos = p.getLocation().clone().add(dir.clone().multiply(2));
                         new BukkitRunnable() {
                             int ticks = 0;
                             @Override public void run() {
-                                if (ticks >= 40 || !p.isOnline()) { cancel(); return; }
+                                if (ticks >= 40 || !p.isOnline() || p.isDead() || !p.getWorld().equals(pos.getWorld())) {
+                                    cancel();
+                                    return;
+                                }
                                 pos.add(dir.clone().multiply(0.35));
                                 for (double y = 0; y < 3; y += 0.7) spawnRing(pos.clone().add(0, y, 0), 1.5 + y * 0.3, 12, Particle.CLOUD, dust);
                                 if (ticks % 8 == 0) {
                                     for (LivingEntity e : nearbyTargets(p, pos, 4.0)) {
                                         damageTarget(p, e, 2.5 * m);
-                                        e.setVelocity(pos.toVector().subtract(e.getLocation().toVector()).normalize().multiply(0.45).setY(0.25));
+                                        e.setVelocity(safeDirBetween(e.getLocation(), pos).multiply(0.45).setY(0.25));
                                     }
                                 }
                                 ticks += 4;
@@ -869,7 +1020,10 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                     case 1 -> {
                         p.playSound(p.getLocation(), Sound.BLOCK_STONE_BREAK, 1f, 0.7f);
                         spawnRing(p.getLocation(), 4.5, 28, Particle.DUST, dust);
-                        for (LivingEntity e : nearbyTargets(p, p.getLocation(), 4.5)) { damageTarget(p, e, projDmg); e.setVelocity(e.getVelocity().setY(0.35)); }
+                        for (LivingEntity e : nearbyTargets(p, p.getLocation(), 4.5)) {
+                            damageTarget(p, e, projDmg);
+                            e.setVelocity(e.getVelocity().setY(0.35));
+                        }
                     }
                     case 2 -> {
                         p.playSound(p.getLocation(), Sound.ENTITY_IRON_GOLEM_ATTACK, 1f, 0.8f);
@@ -898,11 +1052,14 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                     case 4 -> new BukkitRunnable() {
                         int wave = 0;
                         @Override public void run() {
-                            if (wave >= 3 || !p.isOnline()) { cancel(); return; }
+                            if (wave >= 3 || !p.isOnline() || p.isDead()) { cancel(); return; }
                             Location c = p.getLocation();
                             c.getWorld().playSound(c, Sound.ENTITY_RAVAGER_ROAR, 0.6f, 0.7f);
                             spawnRing(c, radius, 36, Particle.DUST, dust);
-                            for (LivingEntity e : nearbyTargets(p, c, radius)) { damageTarget(p, e, areaDmg * 0.55); e.addPotionEffect(new PotionEffect(PotionEffectType.SLOWNESS, 40, 1)); }
+                            for (LivingEntity e : nearbyTargets(p, c, radius)) {
+                                damageTarget(p, e, areaDmg * 0.55);
+                                e.addPotionEffect(new PotionEffect(PotionEffectType.SLOWNESS, 40, 1));
+                            }
                             wave++;
                         }
                     }.runTaskTimer(this, 0L, 20L);
@@ -917,7 +1074,7 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                                 spawnRing(p.getLocation(), 4.5, 24, Particle.DUST, dust);
                                 for (LivingEntity e : nearbyTargets(p, p.getLocation(), 4.5)) {
                                     damageTarget(p, e, 3.5);
-                                    e.setVelocity(e.getLocation().toVector().subtract(p.getLocation().toVector()).normalize().multiply(0.7).setY(0.3));
+                                    e.setVelocity(safeDirBetween(p.getLocation(), e.getLocation()).multiply(0.7).setY(0.3));
                                 }
                                 ticks += 30;
                             }
@@ -931,7 +1088,11 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                         p.playSound(p.getLocation(), Sound.BLOCK_GLASS_BREAK, 1f, 1.5f);
                         launchProj(p, Particle.SNOWFLAKE, dust, 1.35, range, 1.1, (loc, t) -> {
                             loc.getWorld().spawnParticle(Particle.SNOWFLAKE, loc, 14, 0.25, 0.25, 0.25, 0.04);
-                            if (t != null) { damageTarget(p, t, projDmg); t.addPotionEffect(new PotionEffect(PotionEffectType.SLOWNESS, 60, 1)); t.setFreezeTicks(Math.min(t.getMaxFreezeTicks(), t.getFreezeTicks() + 90)); }
+                            if (t != null) {
+                                damageTarget(p, t, projDmg);
+                                t.addPotionEffect(new PotionEffect(PotionEffectType.SLOWNESS, 60, 1));
+                                t.setFreezeTicks(Math.min(t.getMaxFreezeTicks(), t.getFreezeTicks() + 90));
+                            }
                         });
                     }
                     case 2 -> {
@@ -951,7 +1112,10 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                         new BukkitRunnable() {
                             int ticks = 0;
                             @Override public void run() {
-                                if (ticks >= (stdMs / 50) || !p.isOnline()) { cancel(); return; }
+                                if (ticks >= (stdMs / 50) || !p.isOnline() || p.isDead() || !p.getWorld().equals(zone.getWorld())) {
+                                    cancel();
+                                    return;
+                                }
                                 zone.getWorld().spawnParticle(Particle.SNOWFLAKE, zone.clone().add(0, 1.8, 0), 35, radius * 0.6, 1.2, radius * 0.6, 0.02);
                                 for (LivingEntity e : nearbyTargets(p, zone, radius)) {
                                     damageTarget(p, e, 2.0);
@@ -969,7 +1133,10 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                         new BukkitRunnable() {
                             int ticks = 0;
                             @Override public void run() {
-                                if (ticks >= (ultMs / 50) || !p.isOnline()) { cancel(); return; }
+                                if (ticks >= (ultMs / 50) || !p.isOnline() || p.isDead() || !p.getWorld().equals(dome.getWorld())) {
+                                    cancel();
+                                    return;
+                                }
                                 spawnRing(dome, radius + 1.5, 40, Particle.SNOWFLAKE, dust);
                                 for (LivingEntity e : nearbyTargets(p, dome, radius + 1.5)) {
                                     damageTarget(p, e, 2.5);
@@ -993,15 +1160,20 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                             if (t != null) {
                                 damageTarget(p, t, projDmg * m);
                                 for (LivingEntity near : nearbyTargets(p, t.getLocation(), 4.0)) {
-                                    if (!near.getUniqueId().equals(t.getUniqueId())) { damageTarget(p, near, projDmg * 0.45 * m); break; }
+                                    if (!near.getUniqueId().equals(t.getUniqueId())) {
+                                        damageTarget(p, near, projDmg * 0.45 * m);
+                                        break;
+                                    }
                                 }
                             }
                         });
                     }
                     case 2 -> {
                         p.playSound(p.getLocation(), Sound.ENTITY_LIGHTNING_BOLT_THUNDER, 0.5f, 1.9f);
-                        Location s = p.getLocation(), d = safeTeleport(p, 8.5);
-                        p.teleport(d); p.setFallDistance(0f);
+                        Location s = p.getLocation().clone();
+                        Location d = safeTeleport(p, 8.5);
+                        p.teleport(d);
+                        p.setFallDistance(0f);
                         s.getWorld().spawnParticle(Particle.ELECTRIC_SPARK, s.add(0, 1, 0), 18, 0.3, 0.5, 0.3, 0.1);
                         d.getWorld().spawnParticle(Particle.ELECTRIC_SPARK, d.clone().add(0, 1, 0), 18, 0.3, 0.5, 0.3, 0.1);
                         for (LivingEntity e : nearbyTargets(p, d, 2.8)) damageTarget(p, e, 3.5 * m);
@@ -1012,21 +1184,30 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                         new BukkitRunnable() {
                             int ticks = 0;
                             @Override public void run() {
-                                if (ticks >= (stdMs / 50) || !p.isOnline()) { cancel(); return; }
+                                if (ticks >= (stdMs / 50) || !p.isOnline() || p.isDead() || !p.getWorld().equals(c.getWorld())) {
+                                    cancel();
+                                    return;
+                                }
                                 spawnRing(c, 4.5, 28, Particle.DUST, dust);
                                 for (LivingEntity e : nearbyTargets(p, c, 5.0)) {
-                                    if (e.getLocation().distance(c) >= 3.2) { e.addPotionEffect(new PotionEffect(PotionEffectType.SLOWNESS, 25, 2)); damageTarget(p, e, 1.5 * m); }
+                                    if (e.getLocation().distance(c) >= 3.2) {
+                                        e.addPotionEffect(new PotionEffect(PotionEffectType.SLOWNESS, 25, 2));
+                                        damageTarget(p, e, 1.5 * m);
+                                    }
                                 }
                                 ticks += 15;
                             }
                         }.runTaskTimer(this, 0L, 15L);
                     }
                     case 4 -> {
-                        Location target = safeTeleport(p, 16.0);
+                        Location target = targetPoint(p, 16.0);
                         new BukkitRunnable() {
                             int strikes = 0;
                             @Override public void run() {
-                                if (strikes >= 3 || !p.isOnline()) { cancel(); return; }
+                                if (strikes >= 3 || !p.isOnline() || p.isDead() || !p.getWorld().equals(target.getWorld())) {
+                                    cancel();
+                                    return;
+                                }
                                 Location st = target.clone().add((Math.random() - 0.5) * 4, 0, (Math.random() - 0.5) * 4);
                                 st.getWorld().strikeLightningEffect(st);
                                 for (LivingEntity e : nearbyTargets(p, st, 4.0)) damageTarget(p, e, areaDmg * 0.65 * m);
@@ -1068,9 +1249,12 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                         bloomHealExpiry.put(p.getUniqueId(), exp);
                         new BukkitRunnable() {
                             @Override public void run() {
-                                if (!p.isOnline() || p.isDead() || System.currentTimeMillis() > bloomHealExpiry.getOrDefault(p.getUniqueId(), 0L)) { cancel(); return; }
-                                var maxA = p.getAttribute(Attribute.MAX_HEALTH);
-                                p.setHealth(Math.min(maxA != null ? maxA.getValue() : 20.0, p.getHealth() + 2.0));
+                                Long active = bloomHealExpiry.get(p.getUniqueId());
+                                if (!p.isOnline() || p.isDead() || active == null || active != exp || System.currentTimeMillis() > exp) {
+                                    cancel();
+                                    return;
+                                }
+                                healEntity(p, 2.0);
                                 spawnRing(p.getLocation(), 1.2, 16, Particle.CHERRY_LEAVES, dust);
                             }
                         }.runTaskTimer(this, 20L, 40L);
@@ -1078,7 +1262,10 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                     case 4 -> {
                         p.playSound(p.getLocation(), Sound.ENTITY_ARROW_HIT, 1f, 0.8f);
                         spawnRing(p.getLocation(), radius, 32, Particle.DUST, dust);
-                        for (LivingEntity e : nearbyTargets(p, p.getLocation(), radius)) { damageTarget(p, e, areaDmg * 0.85); e.addPotionEffect(new PotionEffect(PotionEffectType.WEAKNESS, 60, 0)); }
+                        for (LivingEntity e : nearbyTargets(p, p.getLocation(), radius)) {
+                            damageTarget(p, e, areaDmg * 0.85);
+                            e.addPotionEffect(new PotionEffect(PotionEffectType.WEAKNESS, 60, 0));
+                        }
                     }
                     case 5 -> {
                         Location garden = p.getLocation().clone();
@@ -1086,15 +1273,19 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                         new BukkitRunnable() {
                             int ticks = 0;
                             @Override public void run() {
-                                if (ticks >= (ultMs / 50) || !p.isOnline()) { cancel(); return; }
+                                if (ticks >= (ultMs / 50) || !p.isOnline() || p.isDead() || !p.getWorld().equals(garden.getWorld())) {
+                                    cancel();
+                                    return;
+                                }
                                 spawnRing(garden, radius + 1, 36, Particle.CHERRY_LEAVES, dust);
                                 for (Player ally : garden.getWorld().getPlayers()) {
                                     if (ally.getLocation().distance(garden) <= radius + 1 && isAlly(p, ally)) {
-                                        var maxA = ally.getAttribute(Attribute.MAX_HEALTH);
-                                        ally.setHealth(Math.min(maxA != null ? maxA.getValue() : 20.0, ally.getHealth() + 2.0));
+                                        healEntity(ally, 2.0);
                                     }
                                 }
-                                for (LivingEntity e : nearbyTargets(p, garden, radius + 1)) e.addPotionEffect(new PotionEffect(PotionEffectType.SLOWNESS, 35, 0));
+                                for (LivingEntity e : nearbyTargets(p, garden, radius + 1)) {
+                                    e.addPotionEffect(new PotionEffect(PotionEffectType.SLOWNESS, 35, 0));
+                                }
                                 ticks += 30;
                             }
                         }.runTaskTimer(this, 0L, 30L);
@@ -1107,14 +1298,20 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                         p.playSound(p.getLocation(), Sound.ENTITY_WITHER_SHOOT, 0.7f, 1.3f);
                         launchProj(p, Particle.SMOKE, dust, 1.35, range, 1.1, (loc, t) -> {
                             loc.getWorld().spawnParticle(Particle.LARGE_SMOKE, loc, 12, 0.3, 0.3, 0.3, 0.03);
-                            if (t != null) { damageTarget(p, t, projDmg); t.addPotionEffect(new PotionEffect(PotionEffectType.BLINDNESS, 40, 0)); t.addPotionEffect(new PotionEffect(PotionEffectType.DARKNESS, 60, 0)); }
+                            if (t != null) {
+                                damageTarget(p, t, projDmg);
+                                t.addPotionEffect(new PotionEffect(PotionEffectType.BLINDNESS, 40, 0));
+                                t.addPotionEffect(new PotionEffect(PotionEffectType.DARKNESS, 60, 0));
+                            }
                         });
                     }
                     case 2 -> {
                         p.playSound(p.getLocation(), Sound.ENTITY_ENDERMAN_TELEPORT, 0.9f, 0.9f);
+                        Location o = p.getLocation().clone();
                         Location dest = safeTeleport(p, 10.0);
-                        p.getWorld().spawnParticle(Particle.LARGE_SMOKE, p.getLocation().add(0, 1, 0), 16, 0.3, 0.5, 0.3, 0.02);
-                        p.teleport(dest); p.setFallDistance(0f);
+                        o.getWorld().spawnParticle(Particle.LARGE_SMOKE, o.add(0, 1, 0), 16, 0.3, 0.5, 0.3, 0.02);
+                        p.teleport(dest);
+                        p.setFallDistance(0f);
                         dest.getWorld().spawnParticle(Particle.LARGE_SMOKE, dest.clone().add(0, 1, 0), 16, 0.3, 0.5, 0.3, 0.02);
                     }
                     case 3 -> {
@@ -1127,9 +1324,15 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                         new BukkitRunnable() {
                             int ticks = 0;
                             @Override public void run() {
-                                if (ticks >= (stdMs / 50) || !p.isOnline()) { cancel(); return; }
+                                if (ticks >= (stdMs / 50) || !p.isOnline() || p.isDead() || !p.getWorld().equals(zone.getWorld())) {
+                                    cancel();
+                                    return;
+                                }
                                 zone.getWorld().spawnParticle(Particle.LARGE_SMOKE, zone.clone().add(0, 1, 0), 28, radius * 0.5, 0.8, radius * 0.5, 0.01);
-                                for (LivingEntity e : nearbyTargets(p, zone, radius)) { e.addPotionEffect(new PotionEffect(PotionEffectType.DARKNESS, 45, 0)); e.addPotionEffect(new PotionEffect(PotionEffectType.SLOWNESS, 40, 0)); }
+                                for (LivingEntity e : nearbyTargets(p, zone, radius)) {
+                                    e.addPotionEffect(new PotionEffect(PotionEffectType.DARKNESS, 45, 0));
+                                    e.addPotionEffect(new PotionEffect(PotionEffectType.SLOWNESS, 40, 0));
+                                }
                                 ticks += 20;
                             }
                         }.runTaskTimer(this, 0L, 20L);
@@ -1156,7 +1359,10 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                             if (pt.getBlock().getType().isSolid()) break;
                             pt.getWorld().spawnParticle(Particle.DUST, pt, 2, 0.05, 0.05, 0.05, 0, dust);
                             for (LivingEntity e : nearbyTargets(p, pt, 1.1)) {
-                                if (hits.add(e.getUniqueId())) { damageTarget(p, e, projDmg); if (hits.size() >= 2) break; }
+                                if (hits.add(e.getUniqueId())) {
+                                    damageTarget(p, e, projDmg);
+                                    if (hits.size() >= 2) break;
+                                }
                             }
                         }
                     }
@@ -1185,9 +1391,16 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                         new BukkitRunnable() {
                             int ticks = 0;
                             @Override public void run() {
-                                if (ticks >= (ultMs / 50) || !p.isOnline()) { cancel(); return; }
+                                if (ticks >= (ultMs / 50) || !p.isOnline() || p.isDead() || !p.getWorld().equals(dome.getWorld())) {
+                                    cancel();
+                                    return;
+                                }
                                 spawnRing(dome, radius + 1, 36, Particle.END_ROD, dust);
-                                for (Player ally : dome.getWorld().getPlayers()) if (ally.getLocation().distance(dome) <= radius + 1 && isAlly(p, ally)) ally.addPotionEffect(new PotionEffect(PotionEffectType.RESISTANCE, 30, 1, true, false));
+                                for (Player ally : dome.getWorld().getPlayers()) {
+                                    if (!ally.isDead() && ally.getLocation().distance(dome) <= radius + 1 && isAlly(p, ally)) {
+                                        ally.addPotionEffect(new PotionEffect(PotionEffectType.RESISTANCE, 30, 1, true, false));
+                                    }
+                                }
                                 for (LivingEntity e : nearbyTargets(p, dome, 14.0)) e.addPotionEffect(new PotionEffect(PotionEffectType.GLOWING, 40, 0));
                                 ticks += 20;
                             }
@@ -1201,7 +1414,10 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                         p.playSound(p.getLocation(), Sound.ENTITY_BLAZE_SHOOT, 1f, 1.5f);
                         launchProj(p, Particle.DUST, dust, 1.35, range, 1.2, (loc, t) -> {
                             loc.getWorld().spawnParticle(Particle.FLAME, loc, 20, 0.5, 0.5, 0.5, 0.06);
-                            for (LivingEntity e : nearbyTargets(p, loc, 2.8)) { damageTarget(p, e, projDmg); e.setFireTicks(Math.max(e.getFireTicks(), 60)); }
+                            for (LivingEntity e : nearbyTargets(p, loc, 2.8)) {
+                                damageTarget(p, e, projDmg);
+                                e.setFireTicks(Math.max(e.getFireTicks(), 60));
+                            }
                         });
                     }
                     case 2 -> {
@@ -1218,7 +1434,11 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                     case 4 -> {
                         p.playSound(p.getLocation(), Sound.ENTITY_GENERIC_EXPLODE, 0.8f, 1.4f);
                         spawnRing(p.getLocation(), radius, 36, Particle.DUST, dust);
-                        for (LivingEntity e : nearbyTargets(p, p.getLocation(), radius)) { damageTarget(p, e, areaDmg); e.setFireTicks(Math.max(e.getFireTicks(), 70)); e.addPotionEffect(new PotionEffect(PotionEffectType.BLINDNESS, 35, 0)); }
+                        for (LivingEntity e : nearbyTargets(p, p.getLocation(), radius)) {
+                            damageTarget(p, e, areaDmg);
+                            e.setFireTicks(Math.max(e.getFireTicks(), 70));
+                            e.addPotionEffect(new PotionEffect(PotionEffectType.BLINDNESS, 35, 0));
+                        }
                     }
                     case 5 -> {
                         p.playSound(p.getLocation(), Sound.ENTITY_WITHER_SPAWN, 0.7f, 1.5f);
@@ -1228,43 +1448,60 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                         Location c = p.getLocation().clone();
                         new BukkitRunnable() {
                             double r = 1.5;
-                            @Override public void run() { if (r > 7.5 || !p.isOnline()) { cancel(); return; } spawnRing(c, r, 32, Particle.FLAME, dust); r += 1.5; }
+                            @Override public void run() {
+                                if (r > 7.5 || !p.isOnline() || !p.getWorld().equals(c.getWorld())) { cancel(); return; }
+                                spawnRing(c, r, 32, Particle.FLAME, dust);
+                                r += 1.5;
+                            }
                         }.runTaskTimer(this, 0L, 2L);
-                        for (LivingEntity e : nearbyTargets(p, c, 7.5)) { damageTarget(p, e, ultDmg); e.setFireTicks(Math.max(e.getFireTicks(), 100)); }
+                        for (LivingEntity e : nearbyTargets(p, c, 7.5)) {
+                            damageTarget(p, e, ultDmg);
+                            e.setFireTicks(Math.max(e.getFireTicks(), 100));
+                        }
                     }
                 }
-                      }
-            case LUNAR -> {
+                                    }
+                case LUNAR -> {
                 double m = hasUlt(p.getUniqueId(), GemType.LUNAR) ? 1.25 : 1.0;
                 switch (slot) {
                     case 1 -> {
                         p.playSound(p.getLocation(), Sound.ENTITY_ALLAY_AMBIENT_WITHOUT_ITEM, 1f, 1.5f);
                         launchProj(p, Particle.DUST, dust, 1.3, range, 1.3, (loc, t) -> {
                             loc.getWorld().spawnParticle(Particle.END_ROD, loc, 12, 0.3, 0.3, 0.3, 0.04);
-                            if (t != null) { damageTarget(p, t, projDmg * m); t.addPotionEffect(new PotionEffect(PotionEffectType.GLOWING, 60, 0)); }
+                            if (t != null) {
+                                damageTarget(p, t, projDmg * m);
+                                t.addPotionEffect(new PotionEffect(PotionEffectType.GLOWING, 60, 0));
+                            }
                         });
                     }
                     case 2 -> {
                         p.playSound(p.getLocation(), Sound.ENTITY_ENDERMAN_TELEPORT, 0.8f, 1.5f);
-                        Location o = p.getLocation(), d = safeTeleport(p, 9.0);
+                        Location o = p.getLocation().clone();
+                        Location d = safeTeleport(p, 9.0);
                         o.getWorld().spawnParticle(Particle.END_ROD, o.add(0, 1, 0), 16, 0.3, 0.5, 0.3, 0.03);
-                        p.teleport(d); p.setFallDistance(0f);
+                        p.teleport(d);
+                        p.setFallDistance(0f);
                         d.getWorld().spawnParticle(Particle.END_ROD, d.clone().add(0, 1, 0), 16, 0.3, 0.5, 0.3, 0.03);
                     }
                     case 3 -> {
                         p.playSound(p.getLocation(), Sound.BLOCK_AMETHYST_BLOCK_CHIME, 1f, 1.3f);
-                        p.removePotionEffect(PotionEffectType.POISON); p.removePotionEffect(PotionEffectType.SLOWNESS); p.removePotionEffect(PotionEffectType.WEAKNESS);
+                        p.removePotionEffect(PotionEffectType.POISON);
+                        p.removePotionEffect(PotionEffectType.SLOWNESS);
+                        p.removePotionEffect(PotionEffectType.WEAKNESS);
                         p.addPotionEffect(new PotionEffect(PotionEffectType.NIGHT_VISION, (int) (stdMs / 50), 0, true, false));
                         shields.put(p.getUniqueId(), new ShieldState(0.35, 0.35, 0, false, false, false, false, false, false, System.currentTimeMillis() + stdMs));
                     }
                     case 4 -> {
-                        Location st = safeTeleport(p, 16.0);
+                        Location st = targetPoint(p, 16.0);
                         spawnRing(st, 4.5, 28, Particle.DUST, dust);
                         Bukkit.getScheduler().runTaskLater(this, () -> {
-                            if (!p.isOnline()) return;
+                            if (!p.isOnline() || p.isDead() || !p.getWorld().equals(st.getWorld())) return;
                             st.getWorld().playSound(st, Sound.ENTITY_GENERIC_EXPLODE, 0.8f, 1.5f);
                             st.getWorld().spawnParticle(Particle.END_ROD, st.clone().add(0, 2, 0), 30, 1.2, 2.0, 1.2, 0.05);
-                            for (LivingEntity e : nearbyTargets(p, st, 4.5)) { damageTarget(p, e, areaDmg * m); e.addPotionEffect(new PotionEffect(PotionEffectType.LEVITATION, 20, 0)); }
+                            for (LivingEntity e : nearbyTargets(p, st, 4.5)) {
+                                damageTarget(p, e, areaDmg * m);
+                                e.addPotionEffect(new PotionEffect(PotionEffectType.LEVITATION, 20, 0));
+                            }
                         }, 14L);
                     }
                     case 5 -> {
@@ -1275,9 +1512,16 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                         new BukkitRunnable() {
                             int ticks = 0;
                             @Override public void run() {
-                                if (ticks >= (ultMs / 50) || !p.isOnline()) { cancel(); return; }
+                                if (ticks >= (ultMs / 50) || !p.isOnline() || p.isDead() || !p.getWorld().equals(zone.getWorld())) {
+                                    cancel();
+                                    return;
+                                }
                                 spawnRing(zone, radius + 1, 36, Particle.DUST, dust);
-                                for (LivingEntity e : nearbyTargets(p, zone, radius + 1)) { e.addPotionEffect(new PotionEffect(PotionEffectType.DARKNESS, 40, 0)); e.addPotionEffect(new PotionEffect(PotionEffectType.WEAKNESS, 40, 0)); damageTarget(p, e, 2.0); }
+                                for (LivingEntity e : nearbyTargets(p, zone, radius + 1)) {
+                                    e.addPotionEffect(new PotionEffect(PotionEffectType.DARKNESS, 40, 0));
+                                    e.addPotionEffect(new PotionEffect(PotionEffectType.WEAKNESS, 40, 0));
+                                    damageTarget(p, e, 2.0);
+                                }
                                 ticks += 20;
                             }
                         }.runTaskTimer(this, 0L, 20L);
@@ -1291,15 +1535,19 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                         p.playSound(p.getLocation(), Sound.ENTITY_PHANTOM_FLAP, 1f, 1.1f);
                         launchProj(p, Particle.ELECTRIC_SPARK, dust, 1.4, range, 1.3, (loc, t) -> {
                             loc.getWorld().spawnParticle(Particle.CLOUD, loc, 12, 0.4, 0.4, 0.4, 0.05);
-                            if (t != null) { damageTarget(p, t, projDmg * m); t.setVelocity(loc.getDirection().setY(0.3).normalize().multiply(0.9)); }
+                            if (t != null) {
+                                damageTarget(p, t, projDmg * m);
+                                t.setVelocity(loc.getDirection().setY(0.3).normalize().multiply(0.9));
+                            }
                         });
                     }
                     case 2 -> {
                         p.playSound(p.getLocation(), Sound.ENTITY_LIGHTNING_BOLT_THUNDER, 0.4f, 1.6f);
-                        safeDash(p, 1.35, 10, l -> l.getWorld().spawnParticle(Particle.CLOUD, l, 8, 0.3, 0.3, 0.3, 0.02), (l, hits) -> hits.forEach(e -> {
-                            damageTarget(p, e, 2.5 * m);
-                            e.setVelocity(e.getLocation().toVector().subtract(l.toVector()).normalize().multiply(0.8).setY(0.25));
-                        }));
+                        safeDash(p, 1.35, 10, l -> l.getWorld().spawnParticle(Particle.CLOUD, l, 8, 0.3, 0.3, 0.3, 0.02),
+                            (l, hits) -> hits.forEach(e -> {
+                                damageTarget(p, e, 2.5 * m);
+                                e.setVelocity(safeDirBetween(l, e.getLocation()).multiply(0.8).setY(0.25));
+                            }));
                     }
                     case 3 -> {
                         p.playSound(p.getLocation(), Sound.BLOCK_BEACON_AMBIENT, 1f, 1.3f);
@@ -1307,16 +1555,22 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                         shields.put(p.getUniqueId(), new ShieldState(0.30, 0.45, 0, false, false, true, false, false, false, System.currentTimeMillis() + stdMs));
                     }
                     case 4 -> {
-                        Vector dir = p.getLocation().getDirection().setY(0).normalize();
+                        Vector dir = safeHorizDir(p);
                         Location pos = p.getLocation().clone().add(dir.clone().multiply(2));
                         new BukkitRunnable() {
                             int ticks = 0;
                             @Override public void run() {
-                                if (ticks >= (stdMs / 50) || !p.isOnline()) { cancel(); return; }
+                                if (ticks >= (stdMs / 50) || !p.isOnline() || p.isDead() || !p.getWorld().equals(pos.getWorld())) {
+                                    cancel();
+                                    return;
+                                }
                                 pos.add(dir.clone().multiply(0.3));
                                 spawnRing(pos.clone().add(0, 1.5, 0), 3.8, 24, Particle.CLOUD, dust);
                                 pos.getWorld().spawnParticle(Particle.ELECTRIC_SPARK, pos.clone().add(0, 1.5, 0), 12, 1.5, 0.8, 1.5, 0.05);
-                                for (LivingEntity e : nearbyTargets(p, pos, 4.2)) { damageTarget(p, e, 2.2 * m); e.setVelocity(e.getVelocity().add(pos.toVector().subtract(e.getLocation().toVector()).normalize().multiply(0.4))); }
+                                for (LivingEntity e : nearbyTargets(p, pos, 4.2)) {
+                                    damageTarget(p, e, 2.2 * m);
+                                    e.setVelocity(e.getVelocity().add(safeDirBetween(e.getLocation(), pos).multiply(0.4)));
+                                }
                                 ticks += 15;
                             }
                         }.runTaskTimer(this, 0L, 15L);
@@ -1327,7 +1581,10 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                         new BukkitRunnable() {
                             int ticks = 0;
                             @Override public void run() {
-                                if (ticks >= (ultMs / 50) || !p.isOnline()) { cancel(); return; }
+                                if (ticks >= (ultMs / 50) || !p.isOnline() || p.isDead() || !p.getWorld().equals(eye.getWorld())) {
+                                    cancel();
+                                    return;
+                                }
                                 spawnRing(eye, radius + 2, 42, Particle.ELECTRIC_SPARK, dust);
                                 for (LivingEntity e : nearbyTargets(p, eye, radius + 2)) damageTarget(p, e, 2.5 * m);
                                 ticks += 20;
@@ -1347,7 +1604,8 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                     }
                     case 2 -> {
                         p.playSound(p.getLocation(), Sound.BLOCK_AMETHYST_CLUSTER_STEP, 1f, 1.4f);
-                        safeDash(p, 1.2, 10, l -> l.getWorld().spawnParticle(Particle.DUST, l, 10, 0.25, 0.3, 0.25, 0, dust), (l, hits) -> hits.forEach(e -> damageTarget(p, e, 3.0)));
+                        safeDash(p, 1.2, 10, l -> l.getWorld().spawnParticle(Particle.DUST, l, 10, 0.25, 0.3, 0.25, 0, dust),
+                            (l, hits) -> hits.forEach(e -> damageTarget(p, e, 3.0)));
                     }
                     case 3 -> {
                         p.playSound(p.getLocation(), Sound.BLOCK_AMETHYST_BLOCK_PLACE, 1f, 1.2f);
@@ -1355,10 +1613,10 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                         shields.put(p.getUniqueId(), new ShieldState(0.40, 0.40, 0, false, false, false, false, false, false, System.currentTimeMillis() + stdMs));
                     }
                     case 4 -> {
-                        Location c = safeTeleport(p, 10.0);
+                        Location c = targetPoint(p, 10.0);
                         spawnRing(c, 4.5, 24, Particle.DUST, dust);
                         Bukkit.getScheduler().runTaskLater(this, () -> {
-                            if (!p.isOnline()) return;
+                            if (!p.isOnline() || p.isDead() || !p.getWorld().equals(c.getWorld())) return;
                             c.getWorld().playSound(c, Sound.BLOCK_GLASS_BREAK, 1.2f, 0.7f);
                             c.getWorld().spawnParticle(Particle.EXPLOSION, c, 2, 0.5, 0.5, 0.5, 0);
                             for (LivingEntity e : nearbyTargets(p, c, 5.0)) damageTarget(p, e, areaDmg * 1.15);
@@ -1378,7 +1636,10 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                         p.playSound(p.getLocation(), Sound.ENTITY_SPIDER_AMBIENT, 1f, 1.4f);
                         launchProj(p, Particle.DUST, dust, 1.3, range, 1.1, (loc, t) -> {
                             loc.getWorld().spawnParticle(Particle.ITEM_SLIME, loc, 14, 0.3, 0.3, 0.3, 0.05);
-                            if (t != null) { damageTarget(p, t, projDmg * 0.8); t.addPotionEffect(new PotionEffect(PotionEffectType.POISON, 80, 1)); }
+                            if (t != null) {
+                                damageTarget(p, t, projDmg * 0.8);
+                                t.addPotionEffect(new PotionEffect(PotionEffectType.POISON, 80, 1));
+                            }
                         });
                     }
                     case 2 -> {
@@ -1390,8 +1651,11 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                     }
                     case 3 -> {
                         p.playSound(p.getLocation(), Sound.ENTITY_WITCH_DRINK, 1f, 1.2f);
-                        p.removePotionEffect(PotionEffectType.POISON); p.removePotionEffect(PotionEffectType.WITHER);
-                        p.removePotionEffect(PotionEffectType.SLOWNESS); p.removePotionEffect(PotionEffectType.WEAKNESS); p.removePotionEffect(PotionEffectType.BLINDNESS);
+                        p.removePotionEffect(PotionEffectType.POISON);
+                        p.removePotionEffect(PotionEffectType.WITHER);
+                        p.removePotionEffect(PotionEffectType.SLOWNESS);
+                        p.removePotionEffect(PotionEffectType.WEAKNESS);
+                        p.removePotionEffect(PotionEffectType.BLINDNESS);
                         shields.put(p.getUniqueId(), new ShieldState(0.25, 0.25, 0, false, false, false, false, true, false, System.currentTimeMillis() + stdMs));
                     }
                     case 4 -> {
@@ -1399,9 +1663,15 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                         new BukkitRunnable() {
                             int ticks = 0;
                             @Override public void run() {
-                                if (ticks >= (stdMs / 50) || !p.isOnline()) { cancel(); return; }
+                                if (ticks >= (stdMs / 50) || !p.isOnline() || p.isDead() || !p.getWorld().equals(cloud.getWorld())) {
+                                    cancel();
+                                    return;
+                                }
                                 cloud.getWorld().spawnParticle(Particle.DUST, cloud.clone().add(0, 1, 0), 30, radius * 0.5, 0.8, radius * 0.5, 0, dust);
-                                for (LivingEntity e : nearbyTargets(p, cloud, radius)) { e.addPotionEffect(new PotionEffect(PotionEffectType.POISON, 45, 0)); e.addPotionEffect(new PotionEffect(PotionEffectType.WEAKNESS, 45, 0)); }
+                                for (LivingEntity e : nearbyTargets(p, cloud, radius)) {
+                                    e.addPotionEffect(new PotionEffect(PotionEffectType.POISON, 45, 0));
+                                    e.addPotionEffect(new PotionEffect(PotionEffectType.WEAKNESS, 45, 0));
+                                }
                                 ticks += 20;
                             }
                         }.runTaskTimer(this, 0L, 20L);
@@ -1412,7 +1682,10 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                         new BukkitRunnable() {
                             int ticks = 0;
                             @Override public void run() {
-                                if (ticks >= (ultMs / 50) || !p.isOnline()) { cancel(); return; }
+                                if (ticks >= (ultMs / 50) || !p.isOnline() || p.isDead() || !p.getWorld().equals(dom.getWorld())) {
+                                    cancel();
+                                    return;
+                                }
                                 spawnRing(dom, radius + 2, 40, Particle.DUST, dust);
                                 for (LivingEntity e : nearbyTargets(p, dom, radius + 2)) {
                                     e.addPotionEffect(new PotionEffect(PotionEffectType.POISON, 50, 1));
@@ -1433,15 +1706,15 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                             loc.getWorld().spawnParticle(Particle.SOUL, loc, 14, 0.3, 0.3, 0.3, 0.05);
                             if (t != null) {
                                 damageTarget(p, t, projDmg * 0.9);
-                                var maxA = p.getAttribute(Attribute.MAX_HEALTH);
-                                p.setHealth(Math.min(maxA != null ? maxA.getValue() : 20.0, p.getHealth() + 2.0));
+                                healEntity(p, 2.0);
                             }
                         });
                     }
                     case 2 -> {
                         p.playSound(p.getLocation(), Sound.ENTITY_VEX_AMBIENT, 1f, 1.5f);
                         Location d = safeTeleport(p, 9.0);
-                        p.teleport(d); p.setFallDistance(0f);
+                        p.teleport(d);
+                        p.setFallDistance(0f);
                         p.addPotionEffect(new PotionEffect(PotionEffectType.SPEED, 40, 0));
                         d.getWorld().spawnParticle(Particle.SOUL, d.clone().add(0, 1, 0), 18, 0.4, 0.5, 0.4, 0.03);
                     }
@@ -1453,7 +1726,10 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                     case 4 -> {
                         p.playSound(p.getLocation(), Sound.ENTITY_WARDEN_SONIC_BOOM, 0.5f, 1.6f);
                         spawnRing(p.getLocation(), radius, 36, Particle.SOUL_FIRE_FLAME, dust);
-                        for (LivingEntity e : nearbyTargets(p, p.getLocation(), radius)) { damageTarget(p, e, areaDmg * 0.9); e.addPotionEffect(new PotionEffect(PotionEffectType.GLOWING, 80, 0)); }
+                        for (LivingEntity e : nearbyTargets(p, p.getLocation(), radius)) {
+                            damageTarget(p, e, areaDmg * 0.9);
+                            e.addPotionEffect(new PotionEffect(PotionEffectType.GLOWING, 80, 0));
+                        }
                     }
                     case 5 -> {
                         p.playSound(p.getLocation(), Sound.ENTITY_ALLAY_DEATH, 0.8f, 1.2f);
@@ -1470,12 +1746,17 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                 switch (slot) {
                     case 1 -> {
                         p.playSound(p.getLocation(), Sound.BLOCK_ANVIL_LAND, 0.6f, 1.8f);
-                        launchProj(p, Particle.CRIT, dust, 1.6, range, 1.1, (loc, t) -> { if (t != null) damageTarget(p, t, projDmg * 1.15); });
+                        launchProj(p, Particle.CRIT, dust, 1.6, range, 1.1, (loc, t) -> {
+                            if (t != null) damageTarget(p, t, projDmg * 1.15);
+                        });
                     }
                     case 2 -> {
                         p.playSound(p.getLocation(), Sound.ENTITY_IRON_GOLEM_STEP, 1f, 1.1f);
                         safeDash(p, 1.15, 10, l -> l.getWorld().spawnParticle(Particle.CRIT, l, 8, 0.2, 0.3, 0.2, 0.05),
-                            (l, hits) -> hits.forEach(e -> { damageTarget(p, e, 4.0); e.setVelocity(p.getLocation().getDirection().normalize().multiply(1.1).setY(0.3)); }));
+                            (l, hits) -> hits.forEach(e -> {
+                                damageTarget(p, e, 4.0);
+                                e.setVelocity(p.getLocation().getDirection().normalize().multiply(1.1).setY(0.3));
+                            }));
                     }
                     case 3 -> {
                         p.playSound(p.getLocation(), Sound.ITEM_ARMOR_EQUIP_IRON, 1f, 0.8f);
@@ -1487,8 +1768,11 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                         @Override public void run() {
                             if (wave >= 5 || !p.isOnline() || p.isDead()) { cancel(); return; }
                             p.playSound(p.getLocation(), Sound.ENTITY_ARROW_SHOOT, 0.8f, 1.6f);
-                            Vector dir = p.getEyeLocation().getDirection().normalize().add(new Vector((Math.random() - 0.5) * 0.15, (Math.random() - 0.5) * 0.1, (Math.random() - 0.5) * 0.15));
-                            launchProj(p, p.getEyeLocation(), dir, Particle.CRIT, dust, 1.6, 18.0, 1.1, (loc, t) -> { if (t != null) damageTarget(p, t, areaDmg * 0.38); });
+                            Vector dir = p.getEyeLocation().getDirection().normalize().add(
+                                new Vector((Math.random() - 0.5) * 0.15, (Math.random() - 0.5) * 0.1, (Math.random() - 0.5) * 0.15));
+                            launchProj(p, p.getEyeLocation(), dir, Particle.CRIT, dust, 1.6, 18.0, 1.1, (loc, t) -> {
+                                if (t != null) damageTarget(p, t, areaDmg * 0.38);
+                            });
                             wave++;
                         }
                     }.runTaskTimer(this, 0L, 6L);
@@ -1511,13 +1795,18 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                             Location pt = eye.clone().add(step.clone().multiply(i));
                             pt.getWorld().spawnParticle(Particle.SONIC_BOOM, pt, 1, 0, 0, 0, 0);
                             for (LivingEntity e : nearbyTargets(p, pt, 1.6)) {
-                                if (hit.add(e.getUniqueId())) { damageTarget(p, e, projDmg * 0.9); e.setVelocity(step.clone().normalize().multiply(0.7).setY(0.2)); }
+                                if (hit.add(e.getUniqueId())) {
+                                    damageTarget(p, e, projDmg * 0.9);
+                                    e.setVelocity(step.clone().normalize().multiply(0.7).setY(0.2));
+                                }
                             }
                         }
                     }
                     case 2 -> {
                         p.playSound(p.getLocation(), Sound.ENTITY_WARDEN_STEP, 1f, 1.5f);
-                        for (LivingEntity e : nearbyTargets(p, p.getLocation(), 3.5)) e.setVelocity(e.getLocation().toVector().subtract(p.getLocation().toVector()).normalize().multiply(0.9).setY(0.3));
+                        for (LivingEntity e : nearbyTargets(p, p.getLocation(), 3.5)) {
+                            e.setVelocity(safeDirBetween(p.getLocation(), e.getLocation()).multiply(0.9).setY(0.3));
+                        }
                         safeDash(p, 1.4, 8, l -> l.getWorld().spawnParticle(Particle.SONIC_BOOM, l, 1, 0, 0, 0, 0), null);
                     }
                     case 3 -> {
@@ -1544,7 +1833,10 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                         new BukkitRunnable() {
                             int ticks = 0;
                             @Override public void run() {
-                                if (ticks >= (ultMs / 50) || !p.isOnline()) { cancel(); return; }
+                                if (ticks >= (ultMs / 50) || !p.isOnline() || p.isDead() || !p.getWorld().equals(zone.getWorld())) {
+                                    cancel();
+                                    return;
+                                }
                                 spawnRing(zone, radius + 1.5, 32, Particle.SONIC_BOOM, dust);
                                 for (LivingEntity e : nearbyTargets(p, zone, radius + 1.5)) {
                                     damageTarget(p, e, 2.5);
@@ -1564,7 +1856,10 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                         p.playSound(p.getLocation(), Sound.ENTITY_PUFFER_FISH_BLOW_UP, 1f, 1.3f);
                         launchProj(p, Particle.BUBBLE_POP, dust, 1.2, range, 1.2, (loc, t) -> {
                             loc.getWorld().spawnParticle(Particle.BUBBLE_POP, loc, 18, 0.4, 0.4, 0.4, 0.1);
-                            if (t != null) { damageTarget(p, t, projDmg * (wet ? 1.15 : 0.9)); t.setVelocity(loc.getDirection().normalize().multiply(0.7).setY(0.45)); }
+                            if (t != null) {
+                                damageTarget(p, t, projDmg * (wet ? 1.15 : 0.9));
+                                t.setVelocity(loc.getDirection().normalize().multiply(0.7).setY(0.45));
+                            }
                         });
                     }
                     case 2 -> {
@@ -1598,7 +1893,9 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                 switch (slot) {
                     case 1 -> {
                         p.playSound(p.getLocation(), Sound.ENTITY_SNOWBALL_THROW, 1f, 1.4f);
-                        launchProj(p, Particle.COMPOSTER, dust, 1.45, range, 1.1, (loc, t) -> { if (t != null) damageTarget(p, t, projDmg); });
+                        launchProj(p, Particle.COMPOSTER, dust, 1.45, range, 1.1, (loc, t) -> {
+                            if (t != null) damageTarget(p, t, projDmg);
+                        });
                     }
                     case 2 -> {
                         String g = p.getLocation().clone().add(0, -1, 0).getBlock().getType().name();
@@ -1626,11 +1923,16 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                         new BukkitRunnable() {
                             int ticks = 0;
                             @Override public void run() {
-                                if (ticks >= (ultMs / 50) || !p.isOnline()) { cancel(); return; }
+                                if (ticks >= (ultMs / 50) || !p.isOnline() || p.isDead() || !p.getWorld().equals(sanct.getWorld())) {
+                                    cancel();
+                                    return;
+                                }
                                 spawnRing(sanct, radius + 1, 36, Particle.COMPOSTER, dust);
-                                for (Player ally : sanct.getWorld().getPlayers()) if (ally.getLocation().distance(sanct) <= radius + 1 && isAlly(p, ally)) {
-                                    ally.addPotionEffect(new PotionEffect(PotionEffectType.RESISTANCE, 35, 0, true, false));
-                                    ally.addPotionEffect(new PotionEffect(PotionEffectType.REGENERATION, 35, 0, true, false));
+                                for (Player ally : sanct.getWorld().getPlayers()) {
+                                    if (!ally.isDead() && ally.getLocation().distance(sanct) <= radius + 1 && isAlly(p, ally)) {
+                                        ally.addPotionEffect(new PotionEffect(PotionEffectType.RESISTANCE, 35, 0, true, false));
+                                        ally.addPotionEffect(new PotionEffect(PotionEffectType.REGENERATION, 35, 0, true, false));
+                                    }
                                 }
                                 for (LivingEntity e : nearbyTargets(p, sanct, radius + 1)) e.addPotionEffect(new PotionEffect(PotionEffectType.SLOWNESS, 30, 2));
                                 ticks += 20;
@@ -1646,7 +1948,7 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                         launchProj(p, Particle.WITCH, dust, 1.4, range, 1.2, (loc, t) -> {
                             loc.getWorld().spawnParticle(Particle.PORTAL, loc, 20, 0.4, 0.4, 0.4, 0.1);
                             for (LivingEntity e : nearbyTargets(p, loc, 3.0)) {
-                                e.setVelocity(e.getVelocity().add(loc.toVector().subtract(e.getLocation().toVector()).normalize().multiply(0.5)));
+                                e.setVelocity(e.getVelocity().add(safeDirBetween(e.getLocation(), loc).multiply(0.5)));
                                 if (t != null && e.getUniqueId().equals(t.getUniqueId())) damageTarget(p, e, projDmg);
                             }
                         });
@@ -1662,37 +1964,47 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                         shields.put(p.getUniqueId(), new ShieldState(0.35, 0.35, 0, false, false, false, false, false, true, System.currentTimeMillis() + stdMs));
                     }
                     case 4 -> {
-                        Location target = safeTeleport(p, 16.0);
+                        Location target = targetPoint(p, 16.0);
                         spawnRing(target, 4.5, 24, Particle.DUST, dust);
                         new BukkitRunnable() {
                             int y = 10;
                             @Override public void run() {
-                                if (!p.isOnline()) { cancel(); return; }
+                                if (!p.isOnline() || p.isDead() || !p.getWorld().equals(target.getWorld())) {
+                                    cancel();
+                                    return;
+                                }
                                 if (y > 0) {
                                     Location m = target.clone().add(0, y, 0);
                                     m.getWorld().spawnParticle(Particle.FLAME, m, 14, 0.3, 0.3, 0.3, 0.02);
                                     m.getWorld().spawnParticle(Particle.PORTAL, m, 10, 0.3, 0.3, 0.3, 0.05);
-                                    y -= 2; return;
+                                    y -= 2;
+                                    return;
                                 }
                                 target.getWorld().playSound(target, Sound.ENTITY_GENERIC_EXPLODE, 1f, 0.8f);
                                 target.getWorld().spawnParticle(Particle.EXPLOSION, target, 3, 0.8, 0.5, 0.8, 0);
-                                for (LivingEntity e : nearbyTargets(p, target, 5.0)) { damageTarget(p, e, areaDmg * 1.15); e.setVelocity(e.getVelocity().setY(0.5)); }
+                                for (LivingEntity e : nearbyTargets(p, target, 5.0)) {
+                                    damageTarget(p, e, areaDmg * 1.15);
+                                    e.setVelocity(e.getVelocity().setY(0.5));
+                                }
                                 cancel();
                             }
                         }.runTaskTimer(this, 0L, 2L);
                     }
                     case 5 -> {
-                        Location bh = safeTeleport(p, 12.0).add(0, 1.2, 0);
+                        Location bh = targetPoint(p, 12.0).add(0, 1.2, 0);
                         bh.getWorld().playSound(bh, Sound.BLOCK_PORTAL_TRIGGER, 0.8f, 0.6f);
                         ultimates.put(p.getUniqueId(), new UltimateState(GemType.COSMIC, System.currentTimeMillis() + ultMs));
                         new BukkitRunnable() {
                             int ticks = 0;
                             @Override public void run() {
-                                if (ticks >= (ultMs / 50) || !p.isOnline()) { cancel(); return; }
+                                if (ticks >= (ultMs / 50) || !p.isOnline() || p.isDead() || !p.getWorld().equals(bh.getWorld())) {
+                                    cancel();
+                                    return;
+                                }
                                 bh.getWorld().spawnParticle(Particle.PORTAL, bh, 45, 0.8, 0.8, 0.8, 0.4);
                                 spawnRing(bh, 8.5, 36, Particle.DUST, dust);
                                 for (LivingEntity e : nearbyTargets(p, bh, 8.5)) {
-                                    e.setVelocity(bh.toVector().subtract(e.getLocation().toVector()).normalize().multiply(0.45));
+                                    e.setVelocity(safeDirBetween(e.getLocation(), bh).multiply(0.45));
                                     if (ticks % 20 == 0) damageTarget(p, e, 2.5);
                                 }
                                 ticks += 5;
@@ -1703,8 +2015,9 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
             }
         }
         return true;
-                }
-// ==================== ABILITY HELPERS ====================
+    }
+
+    // ==================== ABILITY HELPERS ====================
 
     private boolean hasUlt(UUID uuid, GemType gem) {
         UltimateState s = ultimates.get(uuid);
@@ -1714,17 +2027,28 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
     }
 
     private void buildTempFortress(Location center, Material mat, long ticks) {
+        World world = center.getWorld();
+        if (world == null) return;
+        boolean respectSpawn = getConfig().getBoolean("pvp.respect-spawn-protection", true);
         for (int x = -3; x <= 3; x++) {
             for (int z = -3; z <= 3; z++) {
                 double d = Math.hypot(x, z);
                 if (d >= 2.4 && d <= 3.4) {
                     for (int y = 0; y <= 2; y++) {
                         Block b = center.clone().add(x, y, z).getBlock();
+                        if (respectSpawn && isInsideSpawnProtection(b.getLocation())) continue;
                         if (b.getType() == Material.AIR || b.getType() == Material.CAVE_AIR) {
+                            BlockKey key = BlockKey.of(b);
                             b.setType(mat, false);
-                            temporaryBlocks.add(b);
+                            temporaryBlocks.put(key, mat);
                             Bukkit.getScheduler().runTaskLater(this, () -> {
-                                if (temporaryBlocks.remove(b) && b.getType() == mat) b.setType(Material.AIR, false);
+                                Material expected = temporaryBlocks.remove(key);
+                                if (expected != null) {
+                                    Block target = world.getBlockAt(key.x(), key.y(), key.z());
+                                    if (target.getType() == expected) {
+                                        target.setType(Material.AIR, false);
+                                    }
+                                }
                             }, ticks);
                         }
                     }
@@ -1737,18 +2061,27 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
         shields.clear();
         ultimates.clear();
         bloomHealExpiry.clear();
-        for (Block b : new ArrayList<>(temporaryBlocks)) {
-            if (b.getType() != Material.AIR) b.setType(Material.AIR, false);
-            temporaryBlocks.remove(b);
+        for (var entry : new ArrayList<>(temporaryBlocks.entrySet())) {
+            BlockKey key = entry.getKey();
+            Material expected = entry.getValue();
+            World w = Bukkit.getWorld(key.worldId());
+            if (w != null) {
+                Block b = w.getBlockAt(key.x(), key.y(), key.z());
+                if (b.getType() == expected) {
+                    b.setType(Material.AIR, false);
+                }
+            }
+            temporaryBlocks.remove(key);
         }
     }
 
     private boolean isValidTarget(Player caster, Entity entity) {
         if (!(entity instanceof LivingEntity living) || entity.getUniqueId().equals(caster.getUniqueId()) || living.isDead()) return false;
+        if (entity instanceof ArmorStand) return false;
         if (entity instanceof Player target) {
             if (target.getGameMode() == GameMode.CREATIVE || target.getGameMode() == GameMode.SPECTATOR) return false;
             if (!getConfig().getBoolean("pvp.enabled", true)) return false;
-            if (getConfig().getBoolean("pvp.respect-world-pvp", true) && !caster.getWorld().getPVP()) return false;
+            if (getConfig().getBoolean("pvp.respect-world-pvp", true) && (!caster.getWorld().getPVP() || !target.getWorld().getPVP())) return false;
             if (getConfig().getBoolean("pvp.respect-spawn-protection", true) && isInsideSpawnProtection(target.getLocation())) return false;
             if (getConfig().getBoolean("pvp.ally-safe", true) && isAlly(caster, target)) return false;
             return true;
@@ -1766,9 +2099,10 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
         return tA != null && tA.equals(sb.getPlayerTeam(b)) && !tA.allowFriendlyFire();
     }
 
+    @SuppressWarnings("deprecation")
     private boolean isInsideSpawnProtection(Location loc) {
         int r = Bukkit.getSpawnRadius();
-        if (r <= 0) return false;
+        if (r <= 0 || loc.getWorld() == null) return false;
         Location sp = loc.getWorld().getSpawnLocation();
         return Math.abs(loc.getBlockX() - sp.getBlockX()) <= r && Math.abs(loc.getBlockZ() - sp.getBlockZ()) <= r;
     }
@@ -1780,10 +2114,19 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
         target.damage(dmg, src);
     }
 
+    private void healEntity(LivingEntity ent, double amount) {
+        if (ent == null || ent.isDead() || ent.getHealth() <= 0.0) return;
+        var maxA = ent.getAttribute(Attribute.MAX_HEALTH);
+        double maxHp = maxA != null ? maxA.getValue() : 20.0;
+        ent.setHealth(Math.min(maxHp, ent.getHealth() + amount));
+    }
+
     private List<LivingEntity> nearbyTargets(Player caster, Location center, double radius) {
         int cap = getConfig().getInt("abilities.max-entities-per-area", 24);
         List<LivingEntity> list = new ArrayList<>();
-        for (Entity e : center.getWorld().getNearbyEntities(center, radius, radius, radius)) {
+        World w = center.getWorld();
+        if (w == null) return list;
+        for (Entity e : w.getNearbyEntities(center, radius, radius, radius)) {
             if (isValidTarget(caster, e)) {
                 list.add((LivingEntity) e);
                 if (list.size() >= cap) break;
@@ -1796,13 +2139,59 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
         Location eye = p.getEyeLocation();
         Vector dir = eye.getDirection().normalize();
         RayTraceResult hit = p.getWorld().rayTraceBlocks(eye, dir, maxDist, FluidCollisionMode.NEVER, true);
-        double d = hit != null ? Math.max(0.5, hit.getHitPosition().distance(eye.toVector()) - 0.9) : maxDist;
-        Location dest = eye.clone().add(dir.multiply(d));
-        dest.setYaw(p.getLocation().getYaw());
-        dest.setPitch(p.getLocation().getPitch());
-        if (!dest.getBlock().getType().isSolid() && !dest.clone().add(0, 1, 0).getBlock().getType().isSolid()) return dest;
-        Location up = dest.clone().add(0, 1, 0);
-        return (!up.getBlock().getType().isSolid() && !up.clone().add(0, 1, 0).getBlock().getType().isSolid()) ? up : p.getLocation();
+        double dist = hit != null
+            ? Math.max(0.0, hit.getHitPosition().distance(eye.toVector()) - 0.7)
+            : maxDist;
+        if (dist <= 0.05) return p.getLocation();
+
+        Location candidate = eye.clone().add(dir.clone().multiply(dist));
+        if (dir.getY() < 0.35) {
+            candidate.add(0, -1.0, 0);
+        }
+        candidate.setYaw(p.getLocation().getYaw());
+        candidate.setPitch(p.getLocation().getPitch());
+
+        if (isSafeStandLocation(candidate)) return candidate;
+        Location up = candidate.clone().add(0, 1.0, 0);
+        if (isSafeStandLocation(up)) return up;
+        Location down = candidate.clone().add(0, -1.0, 0);
+        if (isSafeStandLocation(down)) return down;
+        return p.getLocation();
+    }
+
+    private boolean isSafeStandLocation(Location loc) {
+        Block feet = loc.getBlock();
+        Block head = loc.clone().add(0, 1, 0).getBlock();
+        return !feet.getType().isSolid() && !head.getType().isSolid();
+    }
+
+    private Location targetPoint(Player p, double maxDist) {
+        Location eye = p.getEyeLocation();
+        Vector dir = eye.getDirection().normalize();
+        RayTraceResult hit = p.getWorld().rayTraceBlocks(eye, dir, maxDist, FluidCollisionMode.NEVER, true);
+        if (hit != null) {
+            return hit.getHitPosition().toLocation(p.getWorld());
+        }
+        Location end = eye.clone().add(dir.multiply(maxDist));
+        RayTraceResult down = p.getWorld().rayTraceBlocks(end, new Vector(0, -1, 0), 12.0, FluidCollisionMode.NEVER, true);
+        return down != null ? down.getHitPosition().toLocation(p.getWorld()) : end;
+    }
+
+    private Vector safeHorizDir(Player p) {
+        Vector d = p.getLocation().getDirection().setY(0);
+        if (d.lengthSquared() < 1e-6) {
+            double yaw = Math.toRadians(p.getLocation().getYaw());
+            return new Vector(-Math.sin(yaw), 0, Math.cos(yaw)).normalize();
+        }
+        return d.normalize();
+    }
+
+    private Vector safeDirBetween(Location from, Location to) {
+        Vector v = to.toVector().subtract(from.toVector());
+        if (v.lengthSquared() < 1e-6) {
+            return new Vector(0, 0, 1);
+        }
+        return v.normalize();
     }
 
     private void safeDash(Player p, double speed, int durationTicks, Consumer<Location> trail, BiConsumer<Location, List<LivingEntity>> onHit) {
@@ -1828,20 +2217,45 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
     }
 
     private void launchProj(Player caster, Location start, Vector dir, Particle part, Particle.DustOptions dust, double speed, double maxRange, double hitRadius, BiConsumer<Location, LivingEntity> onHit) {
-        Location cur = start.clone();
-        Vector step = dir.clone().normalize().multiply(speed);
+        if (dir.lengthSquared() < 1e-6) return;
         World world = start.getWorld();
+        if (world == null) return;
+        Vector norm = dir.clone().normalize();
+        Location cur = start.clone();
+        cur.setDirection(norm);
+        double stepSize = 0.5;
+
         new BukkitRunnable() {
             double traveled = 0;
             @Override public void run() {
-                if (!caster.isOnline() || traveled >= maxRange) { cancel(); return; }
-                cur.add(step);
-                traveled += speed;
-                if (cur.getBlock().getType().isSolid()) { onHit.accept(cur, null); cancel(); return; }
-                if (part == Particle.DUST && dust != null) world.spawnParticle(Particle.DUST, cur, 4, 0.08, 0.08, 0.08, 0, dust);
-                else world.spawnParticle(part, cur, 4, 0.08, 0.08, 0.08, 0.01);
-                for (Entity e : world.getNearbyEntities(cur, hitRadius, hitRadius, hitRadius)) {
-                    if (isValidTarget(caster, e)) { onHit.accept(cur, (LivingEntity) e); cancel(); return; }
+                if (!caster.isOnline() || caster.isDead() || !caster.getWorld().equals(world) || traveled >= maxRange) {
+                    cancel();
+                    return;
+                }
+                double rem = Math.min(speed, maxRange - traveled);
+                while (rem > 1e-6) {
+                    double inc = Math.min(stepSize, rem);
+                    cur.add(norm.clone().multiply(inc));
+                    traveled += inc;
+                    rem -= inc;
+
+                    if (cur.getBlock().getType().isSolid()) {
+                        onHit.accept(cur, null);
+                        cancel();
+                        return;
+                    }
+                    if (part == Particle.DUST && dust != null) {
+                        world.spawnParticle(Particle.DUST, cur, 2, 0.06, 0.06, 0.06, 0, dust);
+                    } else {
+                        world.spawnParticle(part, cur, 2, 0.06, 0.06, 0.06, 0.01);
+                    }
+                    for (Entity e : world.getNearbyEntities(cur, hitRadius, hitRadius, hitRadius)) {
+                        if (isValidTarget(caster, e)) {
+                            onHit.accept(cur, (LivingEntity) e);
+                            cancel();
+                            return;
+                        }
+                    }
                 }
             }
         }.runTaskTimer(this, 0L, 1L);
@@ -1849,15 +2263,26 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
 
     private void spawnRing(Location c, double r, int pts, Particle p, Particle.DustOptions dust) {
         World w = c.getWorld();
+        if (w == null) return;
         for (int i = 0; i < pts; i++) {
             double a = (2 * Math.PI * i) / pts;
             Location pt = c.clone().add(Math.cos(a) * r, 0.2, Math.sin(a) * r);
             if (p == Particle.DUST && dust != null) w.spawnParticle(Particle.DUST, pt, 1, 0, 0, 0, 0, dust);
             else w.spawnParticle(p, pt, 1, 0, 0, 0, 0);
         }
-    }
+                            }
+// ==================== BUKKIT EVENT LISTENERS ====================
 
-    // ==================== BUKKIT EVENT LISTENERS ====================
+    private static final Set<String> BAD_POTION_KEYS = Set.of(
+        "poison", "wither", "slowness", "mining_fatigue", "nausea",
+        "blindness", "hunger", "weakness", "levitation", "unluck",
+        "darkness", "bad_omen", "infested", "oozing", "weaving",
+        "wind_charged", "trial_omen", "raid_omen"
+    );
+
+    private boolean isBadPotion(PotionEffectType type) {
+        return type != null && BAD_POTION_KEYS.contains(type.getKey().getKey());
+    }
 
     @EventHandler
     public void onJoin(PlayerJoinEvent event) {
@@ -1869,26 +2294,36 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
 
         if (!data.firstJoinComplete) {
             data.firstJoinComplete = true;
-            data.dirty = true;
+            data.markDirty();
             if (data.gem != null) {
                 p.sendMessage(MINI.deserialize("<gold>[GemSMP]</gold> <green>You have been blessed with the " + data.gem.tag() + " Gem!</green>"));
+                if (getConfig().getBoolean("guidebook.give-on-first-join", true)) {
+                    giveGuidebook(p, data);
+                }
             }
-            if (getConfig().getBoolean("guidebook.give-on-first-join", true)) giveGuidebook(p, data);
             saveAsync(data);
         }
-        Bukkit.getScheduler().runTaskLater(this, () -> { if (p.isOnline()) renderHud(p, data); }, 10L);
+        Bukkit.getScheduler().runTaskLater(this, () -> {
+            if (p.isOnline()) renderHud(p, data);
+        }, 10L);
     }
 
     @EventHandler
     public void onQuit(PlayerQuitEvent event) {
         Player p = event.getPlayer();
+        UUID id = p.getUniqueId();
         clearAttributeModifiers(p);
-        shields.remove(p.getUniqueId());
-        ultimates.remove(p.getUniqueId());
-        bloomHealExpiry.remove(p.getUniqueId());
-        hudDirty.remove(p.getUniqueId());
-        lastHud.remove(p.getUniqueId());
-        PlayerGemData data = playerCache.remove(p.getUniqueId());
+        shields.remove(id);
+        ultimates.remove(id);
+        bloomHealExpiry.remove(id);
+        hudDirty.remove(id);
+        lastHud.remove(id);
+        lastCombatAt.remove(id);
+        voltProcCooldown.remove(id);
+        netRateLimit.remove(id);
+        venomApplying.remove(id);
+        reflectGuard.remove(id);
+        PlayerGemData data = playerCache.remove(id);
         if (data != null) saveAsync(data);
     }
 
@@ -1906,15 +2341,37 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
         PlayerGemData data = playerCache.get(p.getUniqueId());
         if (data == null) return;
         Bukkit.getScheduler().runTaskLater(this, () -> {
-            if (p.isOnline()) { reapplyPassives(p, data); renderHud(p, data); }
+            if (p.isOnline()) {
+                reapplyPassives(p, data);
+                renderHud(p, data);
+            }
         }, 5L);
+    }
+
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onTempBlockBreak(BlockBreakEvent e) {
+        if (temporaryBlocks.containsKey(BlockKey.of(e.getBlock()))) {
+            e.setCancelled(true);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onEntityExplode(EntityExplodeEvent e) {
+        e.blockList().removeIf(b -> temporaryBlocks.containsKey(BlockKey.of(b)));
+    }
+
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onBlockExplode(BlockExplodeEvent e) {
+        e.blockList().removeIf(b -> temporaryBlocks.containsKey(BlockKey.of(b)));
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onBlockPlace(BlockPlaceEvent e) {
         if (placedBlockCoords.size() >= 10000) {
-            var it = placedBlockCoords.iterator();
-            if (it.hasNext()) { it.next(); it.remove(); }
+            synchronized (placedBlockCoords) {
+                var it = placedBlockCoords.iterator();
+                if (it.hasNext()) { it.next(); it.remove(); }
+            }
         }
         placedBlockCoords.add(coordKey(e.getBlock()));
     }
@@ -1936,8 +2393,10 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
         Player killer = ent.getKiller();
         if (killer == null || !rewardedMobs.add(ent.getUniqueId())) return;
         if (rewardedMobs.size() > 5000) {
-            var it = rewardedMobs.iterator();
-            if (it.hasNext()) { it.next(); it.remove(); }
+            synchronized (rewardedMobs) {
+                var it = rewardedMobs.iterator();
+                if (it.hasNext()) { it.next(); it.remove(); }
+            }
         }
         if (ent instanceof Player || ent instanceof Animals || ent instanceof Villager || ent instanceof WaterMob || ent instanceof Ambient) return;
 
@@ -1961,16 +2420,26 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     public void onDamage(EntityDamageEvent e) {
         if (!(e.getEntity() instanceof Player victim)) return;
+        var cause = e.getCause();
+        if (cause == EntityDamageEvent.DamageCause.VOID
+            || cause == EntityDamageEvent.DamageCause.SUICIDE
+            || cause == EntityDamageEvent.DamageCause.WORLD_BORDER
+            || cause.name().equals("KILL")) {
+            return;
+        }
+
         lastCombatAt.put(victim.getUniqueId(), System.currentTimeMillis());
         PlayerGemData data = playerCache.get(victim.getUniqueId());
-        double dmg = e.getDamage();
-        var cause = e.getCause();
+        double origDmg = e.getDamage();
+        double dmg = origDmg;
 
         if (data != null && data.gem != null) {
             switch (data.gem) {
                 case EMBER -> {
                     if (cause == EntityDamageEvent.DamageCause.FIRE || cause == EntityDamageEvent.DamageCause.FIRE_TICK
-                        || cause == EntityDamageEvent.DamageCause.LAVA || cause == EntityDamageEvent.DamageCause.HOT_FLOOR) dmg *= 0.55;
+                        || cause == EntityDamageEvent.DamageCause.LAVA || cause == EntityDamageEvent.DamageCause.HOT_FLOOR) {
+                        dmg *= 0.55;
+                    }
                 }
                 case GALE, COSMIC -> { if (cause == EntityDamageEvent.DamageCause.FALL) dmg *= 0.55; }
                 case TERRA, CRYSTAL -> dmg *= 0.92;
@@ -1991,12 +2460,18 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
             if (System.currentTimeMillis() > shield.expiresAt) {
                 shields.remove(victim.getUniqueId());
             } else {
-                if (cause == EntityDamageEvent.DamageCause.FALL && shield.absorbFall) { e.setCancelled(true); return; }
+                if (cause == EntityDamageEvent.DamageCause.FALL && shield.absorbFall) {
+                    e.setCancelled(true);
+                    return;
+                }
                 double red = cause == EntityDamageEvent.DamageCause.PROJECTILE ? shield.projRed : shield.red;
                 dmg *= Math.max(0.1, 1.0 - red);
             }
         }
-        e.setDamage(Math.max(0.0, dmg));
+
+        if (Math.abs(dmg - origDmg) > 1e-6) {
+            e.setDamage(Math.max(0.0, dmg));
+        }
     }
 
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
@@ -2004,47 +2479,66 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
         if (e.getDamager() instanceof Player attacker) {
             lastCombatAt.put(attacker.getUniqueId(), System.currentTimeMillis());
             if (hasUlt(attacker.getUniqueId(), GemType.SPIRIT) && e.getEntity() instanceof LivingEntity) {
-                var maxA = attacker.getAttribute(Attribute.MAX_HEALTH);
-                attacker.setHealth(Math.min(maxA != null ? maxA.getValue() : 20.0, attacker.getHealth() + 1.5));
+                healEntity(attacker, 1.5);
             }
         }
         if (!(e.getEntity() instanceof Player victim)) return;
+        if (e.getDamageSource().getDamageType() == DamageType.THORNS) return;
+
         ShieldState shield = shields.get(victim.getUniqueId());
         if (shield == null || System.currentTimeMillis() > shield.expiresAt) return;
-        if (e.getDamager() instanceof LivingEntity att && !att.getUniqueId().equals(victim.getUniqueId())) {
-            if (shield.burn) att.setFireTicks(Math.max(att.getFireTicks(), 60));
-            if (shield.chill) att.addPotionEffect(new PotionEffect(PotionEffectType.SLOWNESS, 50, 1));
-            if (shield.shock) att.damage(1.5, victim);
-            if (shield.thorn) att.damage(2.0, victim);
-            if (shield.reflect > 0.0) att.damage(e.getDamage() * shield.reflect, victim);
+
+        if (e.getDamager() instanceof LivingEntity att && !att.getUniqueId().equals(victim.getUniqueId())
+            && isValidTarget(victim, att) && reflectGuard.add(victim.getUniqueId())) {
+            try {
+                if (shield.burn) att.setFireTicks(Math.max(att.getFireTicks(), 60));
+                if (shield.chill) att.addPotionEffect(new PotionEffect(PotionEffectType.SLOWNESS, 50, 1));
+                DamageSource thornsSrc = DamageSource.builder(DamageType.THORNS).withCausingEntity(victim).withDirectEntity(victim).build();
+                if (!reflectGuard.contains(att.getUniqueId())) {
+                    if (shield.shock) att.damage(1.5, thornsSrc);
+                    if (shield.thorn) att.damage(2.0, thornsSrc);
+                    if (shield.reflect > 0.0) att.damage(e.getDamage() * shield.reflect, thornsSrc);
+                }
+            } finally {
+                reflectGuard.remove(victim.getUniqueId());
+            }
         }
     }
 
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     public void onPotionEffect(EntityPotionEffectEvent e) {
-        if (!(e.getEntity() instanceof Player p) || e.getAction() != EntityPotionEffectEvent.Action.ADDED) return;
+        if (!(e.getEntity() instanceof Player p)) return;
+        if (e.getAction() != EntityPotionEffectEvent.Action.ADDED
+            && e.getAction() != EntityPotionEffectEvent.Action.CHANGED) return;
+
         PotionEffect eff = e.getNewEffect();
         if (eff == null) return;
         PotionEffectType t = eff.getType();
-        if (!t.equals(PotionEffectType.POISON) && !t.equals(PotionEffectType.SLOWNESS) && !t.equals(PotionEffectType.WEAKNESS)
-            && !t.equals(PotionEffectType.WITHER) && !t.equals(PotionEffectType.BLINDNESS)) return;
+        if (!isBadPotion(t)) return;
 
         ShieldState shield = shields.get(p.getUniqueId());
         if (shield != null && System.currentTimeMillis() <= shield.expiresAt && shield.statusImmune) {
             e.setCancelled(true);
             return;
         }
+
         PlayerGemData data = playerCache.get(p.getUniqueId());
-        if (data != null && data.gem == GemType.VENOM) {
-            e.setCancelled(true);
-            p.addPotionEffect(new PotionEffect(t, Math.max(10, (int) Math.round(eff.getDuration() * 0.6)), eff.getAmplifier(), eff.isAmbient(), eff.hasParticles(), eff.hasIcon()));
+        if (data != null && data.gem == GemType.VENOM && eff.getDuration() > 1 && venomApplying.add(p.getUniqueId())) {
+            try {
+                e.setCancelled(true);
+                int reducedTicks = Math.max(1, (int) Math.round(eff.getDuration() * 0.70));
+                p.addPotionEffect(new PotionEffect(t, reducedTicks, eff.getAmplifier(), eff.isAmbient(), eff.hasParticles(), eff.hasIcon()));
+            } finally {
+                venomApplying.remove(p.getUniqueId());
+            }
         }
     }
 
     private String coordKey(Block b) {
         return b.getWorld().getUID() + ":" + b.getX() + ":" + b.getY() + ":" + b.getZ();
-          }
-// ==================== COMMANDS ====================
+    }
+
+    // ==================== COMMANDS ====================
 
     private final class GemCommands implements CommandExecutor, TabCompleter {
 
@@ -2065,58 +2559,163 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                     return true;
                 }
                 if (args.length == 0) {
-                    sender.sendMessage(MINI.deserialize("<red>Usage: /gemadmin <set|xp|level|reset|reload|info></red>"));
+                    sender.sendMessage(MINI.deserialize("<red>Usage: /gemadmin <set|xp|level|reset|cooldowns|reload|info></red>"));
                     return true;
                 }
                 switch (args[0].toLowerCase()) {
-                    case "reload" -> { reloadConfig(); sender.sendMessage(MINI.deserialize("<green>GemSMP config reloaded.</green>")); }
+                    case "reload" -> {
+                        reloadConfig();
+                        sender.sendMessage(MINI.deserialize("<green>GemSMP config reloaded.</green>"));
+                    }
                     case "set" -> {
-                        if (args.length < 3) { sender.sendMessage(MINI.deserialize("<red>Usage: /gemadmin set <player> <gem></red>")); return true; }
+                        if (args.length < 3) {
+                            sender.sendMessage(MINI.deserialize("<red>Usage: /gemadmin set <player> <gem></red>"));
+                            return true;
+                        }
                         GemType gem = GemType.fromInput(args[2]);
                         PlayerGemData data = resolveTarget(args[1]);
-                        if (gem == null || data == null) { sender.sendMessage(MINI.deserialize("<red>Invalid player or gem.</red>")); return true; }
-                        data.gem = gem; data.cooldowns.clear(); data.dirty = true; saveAsync(data);
+                        if (gem == null || data == null) {
+                            sender.sendMessage(MINI.deserialize("<red>Invalid player or gem.</red>"));
+                            return true;
+                        }
+                        data.gem = gem;
+                        data.cooldowns.clear();
+                        data.markDirty();
+                        shields.remove(data.uuid);
+                        ultimates.remove(data.uuid);
+                        bloomHealExpiry.remove(data.uuid);
+                        saveAsync(data);
                         Player on = Bukkit.getPlayer(data.uuid);
-                        if (on != null) { reapplyPassives(on, data); renderHud(on, data); on.sendMessage(MINI.deserialize("<gold>Your gem was set to " + gem.tag() + "!</gold>")); }
+                        if (on != null) {
+                            reapplyPassives(on, data);
+                            renderHud(on, data);
+                            on.sendMessage(MINI.deserialize("<gold>Your gem was set to " + gem.tag() + "!</gold>"));
+                        }
                         sender.sendMessage(MINI.deserialize("<green>Set " + data.username + "'s gem to " + gem.displayName + ".</green>"));
                     }
                     case "xp" -> {
-                        if (args.length < 3) { sender.sendMessage(MINI.deserialize("<red>Usage: /gemadmin xp <player> <amount></red>")); return true; }
+                        if (args.length < 3) {
+                            sender.sendMessage(MINI.deserialize("<red>Usage: /gemadmin xp <player> <amount></red>"));
+                            return true;
+                        }
                         PlayerGemData data = resolveTarget(args[1]);
-                        if (data == null) { sender.sendMessage(MINI.deserialize("<red>Player not found.</red>")); return true; }
+                        if (data == null) {
+                            sender.sendMessage(MINI.deserialize("<red>Player not found.</red>"));
+                            return true;
+                        }
                         long amt;
-                        try { amt = Long.parseLong(args[2]); }
-                        catch (NumberFormatException ex) { sender.sendMessage(MINI.deserialize("<red>Invalid XP number.</red>")); return true; }
+                        try {
+                            amt = Long.parseLong(args[2]);
+                        } catch (NumberFormatException ex) {
+                            sender.sendMessage(MINI.deserialize("<red>Invalid XP number.</red>"));
+                            return true;
+                        }
                         Player on = Bukkit.getPlayer(data.uuid);
-                        if (on != null && amt > 0) grantXp(on, amt);
-                        else { data.totalXp = Math.max(0L, data.totalXp + amt); data.level = calculateLevel(data.totalXp); data.dirty = true; saveAsync(data); }
+                        if (on != null && amt > 0) {
+                            grantXp(on, amt);
+                        } else {
+                            int oldLevel = data.level;
+                            data.totalXp = Math.max(0L, data.totalXp + amt);
+                            data.level = calculateLevel(data.totalXp);
+                            data.markDirty();
+                            saveAsync(data);
+                            if (on != null) {
+                                if (data.level > oldLevel) {
+                                    for (int lvl = oldLevel + 1; lvl <= data.level; lvl++) announceLevelUp(on, data, lvl);
+                                }
+                                renderHud(on, data);
+                            }
+                        }
                         sender.sendMessage(MINI.deserialize("<green>Updated XP for " + data.username + " (" + data.totalXp + " XP, Lv." + data.level + ").</green>"));
                     }
                     case "level" -> {
-                        if (args.length < 3) { sender.sendMessage(MINI.deserialize("<red>Usage: /gemadmin level <player> <1-5></red>")); return true; }
+                        if (args.length < 3) {
+                            sender.sendMessage(MINI.deserialize("<red>Usage: /gemadmin level <player> <1-5></red>"));
+                            return true;
+                        }
                         PlayerGemData data = resolveTarget(args[1]);
-                        if (data == null) { sender.sendMessage(MINI.deserialize("<red>Player not found.</red>")); return true; }
+                        if (data == null) {
+                            sender.sendMessage(MINI.deserialize("<red>Player not found.</red>"));
+                            return true;
+                        }
                         int lvl;
-                        try { lvl = Math.clamp(Integer.parseInt(args[2]), 1, 5); }
-                        catch (NumberFormatException ex) { sender.sendMessage(MINI.deserialize("<red>Invalid level (1-5).</red>")); return true; }
-                        data.level = lvl; data.totalXp = getThreshold(lvl); data.dirty = true; saveAsync(data);
+                        try {
+                            lvl = Math.clamp(Integer.parseInt(args[2]), 1, 5);
+                        } catch (NumberFormatException ex) {
+                            sender.sendMessage(MINI.deserialize("<red>Invalid level (1-5).</red>"));
+                            return true;
+                        }
+                        int oldLevel = data.level;
+                        data.level = lvl;
+                        data.totalXp = getThreshold(lvl);
+                        data.markDirty();
+                        saveAsync(data);
                         Player on = Bukkit.getPlayer(data.uuid);
-                        if (on != null) { announceLevelUp(on, data, lvl); renderHud(on, data); }
+                        if (on != null) {
+                            if (lvl > oldLevel) {
+                                announceLevelUp(on, data, lvl);
+                            } else {
+                                on.sendMessage(MINI.deserialize("<gold>[GemSMP]</gold> <yellow>Your gem level was set to " + lvl + ".</yellow>"));
+                            }
+                            renderHud(on, data);
+                        }
                         sender.sendMessage(MINI.deserialize("<green>Set " + data.username + " to Level " + lvl + ".</green>"));
                     }
                     case "reset" -> {
-                        if (args.length < 2) return true;
+                        if (args.length < 2) {
+                            sender.sendMessage(MINI.deserialize("<red>Usage: /gemadmin reset <player></red>"));
+                            return true;
+                        }
                         PlayerGemData data = resolveTarget(args[1]);
-                        if (data == null) { sender.sendMessage(MINI.deserialize("<red>Player not found.</red>")); return true; }
-                        data.level = 1; data.totalXp = 0L; data.cooldowns.clear(); data.dirty = true; saveAsync(data);
+                        if (data == null) {
+                            sender.sendMessage(MINI.deserialize("<red>Player not found.</red>"));
+                            return true;
+                        }
+                        data.level = 1;
+                        data.totalXp = 0L;
+                        data.cooldowns.clear();
+                        data.markDirty();
+                        shields.remove(data.uuid);
+                        ultimates.remove(data.uuid);
+                        bloomHealExpiry.remove(data.uuid);
+                        saveAsync(data);
                         Player on = Bukkit.getPlayer(data.uuid);
-                        if (on != null) renderHud(on, data);
+                        if (on != null) {
+                            reapplyPassives(on, data);
+                            renderHud(on, data);
+                        }
                         sender.sendMessage(MINI.deserialize("<green>Reset progression for " + data.username + ".</green>"));
                     }
-                    case "info" -> {
-                        if (args.length < 2) return true;
+                    case "cooldowns" -> {
+                        if (args.length < 2) {
+                            sender.sendMessage(MINI.deserialize("<red>Usage: /gemadmin cooldowns <player></red>"));
+                            return true;
+                        }
                         PlayerGemData data = resolveTarget(args[1]);
-                        if (data == null) { sender.sendMessage(MINI.deserialize("<red>Player not found.</red>")); return true; }
+                        if (data == null) {
+                            sender.sendMessage(MINI.deserialize("<red>Player not found.</red>"));
+                            return true;
+                        }
+                        data.cooldowns.clear();
+                        data.markDirty();
+                        saveAsync(data);
+                        Player on = Bukkit.getPlayer(data.uuid);
+                        if (on != null) {
+                            renderHud(on, data);
+                            on.sendMessage(MINI.deserialize("<gold>[GemSMP]</gold> <green>Your ability cooldowns were cleared.</green>"));
+                        }
+                        sender.sendMessage(MINI.deserialize("<green>Cleared cooldowns for " + data.username + ".</green>"));
+                    }
+                    case "info" -> {
+                        if (args.length < 2) {
+                            sender.sendMessage(MINI.deserialize("<red>Usage: /gemadmin info <player></red>"));
+                            return true;
+                        }
+                        PlayerGemData data = resolveTarget(args[1]);
+                        if (data == null) {
+                            sender.sendMessage(MINI.deserialize("<red>Player not found.</red>"));
+                            return true;
+                        }
                         sender.sendMessage(MINI.deserialize("<gold>" + data.username + "</gold> <gray>| Gem: " + (data.gem != null ? data.gem.displayName : "None") + " | Lv." + data.level + " | XP: " + data.totalXp + "</gray>"));
                     }
                     default -> sender.sendMessage(MINI.deserialize("<red>Unknown admin subcommand.</red>"));
@@ -2124,9 +2723,15 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                 return true;
             }
 
-            if (!(sender instanceof Player p)) { sender.sendMessage("Players only."); return true; }
+            if (!(sender instanceof Player p)) {
+                sender.sendMessage("Players only.");
+                return true;
+            }
             PlayerGemData data = playerCache.get(p.getUniqueId());
-            if (data == null || data.gem == null) { p.sendMessage(MINI.deserialize("<red>You do not have an assigned gem.</red>")); return true; }
+            if (data == null || data.gem == null) {
+                p.sendMessage(MINI.deserialize("<red>You do not have an assigned gem.</red>"));
+                return true;
+            }
             if (args.length == 0) {
                 p.sendMessage(MINI.deserialize("<gold>=== " + data.gem.tag() + " <gold>(" + data.gem.title + ") ===</gold>"));
                 p.sendMessage(MINI.deserialize("<gray>Style:</gray> " + data.gem.style + " | <gray>Weakness:</gray> " + data.gem.weakness));
@@ -2143,15 +2748,25 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                     }
                 }
                 case "cast" -> {
-                    if (args.length < 2) { p.sendMessage(MINI.deserialize("<red>Usage: /gem cast <1-5></red>")); return true; }
+                    if (args.length < 2) {
+                        p.sendMessage(MINI.deserialize("<red>Usage: /gem cast <1-5></red>"));
+                        return true;
+                    }
                     try {
                         int slot = Integer.parseInt(args[1]);
-                        if (slot >= 1 && slot <= 5) tryCast(p, slot);
+                        if (slot >= 1 && slot <= 5) {
+                            tryCast(p, slot);
+                        } else {
+                            p.sendMessage(MINI.deserialize("<red>Slot must be 1-5.</red>"));
+                        }
                     } catch (NumberFormatException ignored) {
                         p.sendMessage(MINI.deserialize("<red>Slot must be 1-5.</red>"));
                     }
                 }
-                case "guide" -> { giveGuidebook(p, data); p.sendMessage(MINI.deserialize("<green>Guidebook added to your inventory.</green>")); }
+                case "guide" -> {
+                    giveGuidebook(p, data);
+                    p.sendMessage(MINI.deserialize("<green>Guidebook added to your inventory.</green>"));
+                }
                 case "help" -> p.sendMessage(MINI.deserialize("<gold>Commands:</gold> <yellow>/gem [stats|abilities|cast <1-5>|guide|help]</yellow>, <yellow>/gemlist</yellow>"));
                 default -> p.sendMessage(MINI.deserialize("<red>Unknown subcommand. Try /gem help</red>"));
             }
@@ -2175,7 +2790,7 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                 if (args.length == 1) return List.of("stats", "abilities", "cast", "guide", "help");
                 if (args.length == 2 && args[0].equalsIgnoreCase("cast")) return List.of("1", "2", "3", "4", "5");
             } else if (cmd.getName().equalsIgnoreCase("gemadmin") && sender.hasPermission("gemsmp.admin")) {
-                if (args.length == 1) return List.of("set", "xp", "level", "reset", "reload", "info");
+                if (args.length == 1) return List.of("set", "xp", "level", "reset", "cooldowns", "reload", "info");
                 if (args.length == 2 && !args[0].equalsIgnoreCase("reload")) return Bukkit.getOnlinePlayers().stream().map(Player::getName).toList();
                 if (args.length == 3 && args[0].equalsIgnoreCase("set")) return Arrays.stream(GemType.values()).map(g -> g.name().toLowerCase()).toList();
                 if (args.length == 3 && args[0].equalsIgnoreCase("level")) return List.of("1", "2", "3", "4", "5");
@@ -2185,6 +2800,16 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
     }
 
     // ==================== INNER DATA TYPES & 20-GEM ROSTER ====================
+
+    private record BlockKey(UUID worldId, int x, int y, int z) {
+        static BlockKey of(Block b) {
+            return new BlockKey(b.getWorld().getUID(), b.getX(), b.getY(), b.getZ());
+        }
+    }
+
+    private record PlayerSnapshot(UUID uuid, String username, @Nullable String gemName,
+                                  int level, long totalXp, String cooldowns,
+                                  boolean firstJoinComplete, long seq, @Nullable PlayerGemData source) {}
 
     private record ShieldState(double red, double projRed, double reflect, boolean burn, boolean chill,
                                boolean shock, boolean thorn, boolean statusImmune, boolean absorbFall, long expiresAt) {}
@@ -2199,7 +2824,8 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
         long totalXp;
         final Map<Integer, Long> cooldowns;
         boolean firstJoinComplete;
-        volatile boolean dirty;
+        private final AtomicLong changeSeq = new AtomicLong(0);
+        private final AtomicLong savedSeq = new AtomicLong(0);
 
         PlayerGemData(UUID uuid, String username, GemType gem, int level, long totalXp, Map<Integer, Long> cooldowns, boolean firstJoinComplete) {
             this.uuid = uuid;
@@ -2209,6 +2835,24 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
             this.totalXp = Math.max(0L, totalXp);
             this.cooldowns = new ConcurrentHashMap<>(cooldowns);
             this.firstJoinComplete = firstJoinComplete;
+        }
+
+        void markDirty() { changeSeq.incrementAndGet(); }
+        boolean isDirty() { return changeSeq.get() > savedSeq.get(); }
+        void markSaved(long seq) { savedSeq.accumulateAndGet(seq, Math::max); }
+
+        PlayerSnapshot snapshot(GemSMP plugin) {
+            return new PlayerSnapshot(
+                uuid,
+                username,
+                gem == null ? null : gem.name(),
+                level,
+                totalXp,
+                plugin.serializeCooldowns(cooldowns),
+                firstJoinComplete,
+                changeSeq.get(),
+                this
+            );
         }
 
         boolean isUnlocked(int slot) { return gem != null && slot >= 1 && slot <= 5 && level >= slot; }
@@ -2268,7 +2912,7 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
             "Crystal Shard", "High-velocity crystal shot.", "Crystal Dash", "Dash damaging enemies passed.",
             "Crystal Armor", "Shell granting absorption hearts.", "Crystal Explosion", "Delayed crystal burst.", "Diamond Fortress", "Temporary reversible crystal fortress."),
         VENOM("Venom", "Poison Master", "Damage Over Time & Denial", "Status-immune targets", "#38D138", Color.fromRGB(56, 209, 56), "\u2620",
-            "Toxic Resistance", "Reduces harmful potion durations by 40%.",
+            "Toxic Resistance", "Reduces harmful potion durations by 30%.",
             "Venom Bolt", "Poisoning toxic projectile.", "Toxic Dash", "Dash poisoning enemies near trail.",
             "Venom Guard", "Temporary immunity to harmful effects.", "Toxic Cloud", "Lingering poison cloud.", "Toxic Dominion", "Large poison & wither zone."),
         SPIRIT("Spirit", "Soul Master", "Detection & Mobility", "Lower direct bulk", "#99FFF2", Color.fromRGB(153, 255, 242), "\uD83D\uDC7B",
@@ -2320,4 +2964,4 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
             return null;
         }
     }
-                    }
+                }
