@@ -1,0 +1,25 @@
+name: GemSMP
+version: '${version}'
+main: dev.gemsmp.GemSMP
+description: 20 Gems, 100 Active Powers, Hard Progression Survival Multiplayer Plugin
+authors:
+  - GemSMP
+api-version: '26.3'
+
+commands:
+  gem:
+    description: View your gem, stats, abilities, guidebook, or cast abilities
+    usage: /gem [stats|abilities|cast <1-5>|guide|help]
+    aliases: [gems]
+  gemlist:
+    description: Display all 20 available gems
+    usage: /gemlist
+  gemadmin:
+    description: Administrator commands for GemSMP
+    usage: /gemadmin <set|xp|level|reset|reload|info>
+    permission: gemsmp.admin
+
+permissions:
+  gemsmp.admin:
+    description: Grants access to all GemSMP administrator commands
+    default: op
