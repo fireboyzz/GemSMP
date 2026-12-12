@@ -180,6 +180,8 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
         cfg.addDefault("pvp.damage-passive-mobs", false);
         cfg.addDefault("pvp.boss-damage-multiplier", 1.0);
         cfg.addDefault("guidebook.give-on-first-join", true);
+        cfg.addDefault("textures.custom-font-icons", true);
+        cfg.addDefault("textures.custom-guidebook-model", true);
         cfg.addDefault("storage.backup-interval-minutes", 30);
         cfg.addDefault("storage.max-backups", 10);
         cfg.addDefault("network.protocol-version", 1);
@@ -226,7 +228,7 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
         PluginCommand adminCmd = getCommand("gemadmin");
         if (adminCmd != null) {
             adminCmd.setExecutor(gemHandler);
-            adminCmd.setTabCompleter(adminCmd != null ? gemHandler : null);
+            adminCmd.setTabCompleter(gemHandler);
         }
     }
 
@@ -236,7 +238,6 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
         long hudTicks = Math.max(5L, getConfig().getLong("hud.update-interval-ticks", 10L));
         Bukkit.getScheduler().runTaskTimer(this, this::tickHud, hudTicks, hudTicks);
 
-        // Snapshot on main thread, write off-thread on dbExecutor
         Bukkit.getScheduler().runTaskTimer(this, this::flushDirtySnapshotsAsync, 20L * 60, 20L * 60);
 
         long backupMins = Math.max(5L, getConfig().getLong("storage.backup-interval-minutes", 30));
@@ -512,6 +513,14 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
 
     // ==================== PROGRESSION, COOLDOWNS, HUD & GUIDEBOOK ====================
 
+    private String gemIcon(GemType g) {
+        return g.icon(getConfig().getBoolean("textures.custom-font-icons", true));
+    }
+
+    private String gemTag(GemType g) {
+        return g.tag(getConfig().getBoolean("textures.custom-font-icons", true));
+    }
+
     private long getThreshold(int level) {
         return getConfig().getLong("progression.levels." + Math.clamp(level, 1, 5), switch (level) {
             case 2 -> 500L;
@@ -558,7 +567,7 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
             Title.Times.times(Duration.ofMillis(300), Duration.ofSeconds(2), Duration.ofMillis(500))
         ));
         player.playSound(player.getLocation(), Sound.ENTITY_PLAYER_LEVELUP, 1f, 1.15f);
-        player.sendMessage(MINI.deserialize("<gold>[GemSMP]</gold> <green>Your " + data.gem.tag() + " Gem reached Level " + lvl + "! Unlocked: <aqua>" + unlock + "</aqua></green>"));
+        player.sendMessage(MINI.deserialize("<gold>[GemSMP]</gold> <green>Your " + gemTag(data.gem) + " <green>Gem reached Level " + lvl + "! Unlocked: <aqua>" + unlock + "</aqua></green>"));
     }
 
     private long getRemainingCooldown(PlayerGemData data, int slot) {
@@ -604,7 +613,8 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
         if (!getConfig().getBoolean("hud.enabled", true) || data.gem == null) return;
         hudDirty.remove(p.getUniqueId());
         StringBuilder sb = new StringBuilder();
-        sb.append("<").append(data.gem.hex).append("><b>").append(data.gem.icon).append(" ")
+        sb.append("<white>").append(gemIcon(data.gem)).append("</white> ")
+          .append("<").append(data.gem.hex).append("><b>")
           .append(data.gem.displayName.toUpperCase()).append("</b></").append(data.gem.hex).append("> ")
           .append("<gray>Lv.").append(data.level).append("</gray> ");
 
@@ -645,6 +655,9 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
         meta.title(Component.text("Gem SMP Guidebook", NamedTextColor.GOLD));
         meta.author(Component.text("GemSMP Server", NamedTextColor.AQUA));
         meta.setGeneration(BookMeta.Generation.ORIGINAL);
+        if (getConfig().getBoolean("textures.custom-guidebook-model", true)) {
+            meta.setItemModel(new NamespacedKey("gemsmp", "guidebook"));
+        }
 
         GemType g = data.gem;
         List<Component> pages = new ArrayList<>();
@@ -805,7 +818,7 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
         if (scalar > 0.0) {
             sp.addTransientModifier(new AttributeModifier(speedModifierKey, scalar, AttributeModifier.Operation.MULTIPLY_SCALAR_1));
         }
-    }
+                    }
 // ==================== ABILITY VALIDATION & EXECUTION (ALL 100 ACTIVE POWERS) ====================
 
     private void tryCast(Player p, int slot) {
@@ -1460,7 +1473,7 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                         }
                     }
                 }
-                                    }
+                    }
                 case LUNAR -> {
                 double m = hasUlt(p.getUniqueId(), GemType.LUNAR) ? 1.25 : 1.0;
                 switch (slot) {
@@ -2270,7 +2283,7 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
             if (p == Particle.DUST && dust != null) w.spawnParticle(Particle.DUST, pt, 1, 0, 0, 0, 0, dust);
             else w.spawnParticle(p, pt, 1, 0, 0, 0, 0);
         }
-                            }
+                                    }
 // ==================== BUKKIT EVENT LISTENERS ====================
 
     private static final Set<String> BAD_POTION_KEYS = Set.of(
@@ -2296,7 +2309,7 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
             data.firstJoinComplete = true;
             data.markDirty();
             if (data.gem != null) {
-                p.sendMessage(MINI.deserialize("<gold>[GemSMP]</gold> <green>You have been blessed with the " + data.gem.tag() + " Gem!</green>"));
+                p.sendMessage(MINI.deserialize("<gold>[GemSMP]</gold> <green>You have been blessed with the " + gemTag(data.gem) + " <green>Gem!</green>"));
                 if (getConfig().getBoolean("guidebook.give-on-first-join", true)) {
                     giveGuidebook(p, data);
                 }
@@ -2548,7 +2561,7 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
             if (name.equals("gemlist")) {
                 sender.sendMessage(MINI.deserialize("<gold>=== All 20 Gem SMP Gems ===</gold>"));
                 for (GemType g : GemType.values()) {
-                    sender.sendMessage(MINI.deserialize(g.tag() + " <gray>- " + g.title + " (" + g.style + ")</gray>"));
+                    sender.sendMessage(MINI.deserialize(gemTag(g) + " <gray>- " + g.title + " (" + g.style + ")</gray>"));
                 }
                 return true;
             }
@@ -2565,6 +2578,10 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                 switch (args[0].toLowerCase()) {
                     case "reload" -> {
                         reloadConfig();
+                        for (Player p : Bukkit.getOnlinePlayers()) {
+                            PlayerGemData data = playerCache.get(p.getUniqueId());
+                            if (data != null) renderHud(p, data);
+                        }
                         sender.sendMessage(MINI.deserialize("<green>GemSMP config reloaded.</green>"));
                     }
                     case "set" -> {
@@ -2589,7 +2606,7 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                         if (on != null) {
                             reapplyPassives(on, data);
                             renderHud(on, data);
-                            on.sendMessage(MINI.deserialize("<gold>Your gem was set to " + gem.tag() + "!</gold>"));
+                            on.sendMessage(MINI.deserialize("<gold>Your gem was set to " + gemTag(gem) + "<gold>!</gold>"));
                         }
                         sender.sendMessage(MINI.deserialize("<green>Set " + data.username + "'s gem to " + gem.displayName + ".</green>"));
                     }
@@ -2733,13 +2750,13 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
                 return true;
             }
             if (args.length == 0) {
-                p.sendMessage(MINI.deserialize("<gold>=== " + data.gem.tag() + " <gold>(" + data.gem.title + ") ===</gold>"));
+                p.sendMessage(MINI.deserialize("<gold>=== " + gemTag(data.gem) + " <gold>(" + data.gem.title + ") ===</gold>"));
                 p.sendMessage(MINI.deserialize("<gray>Style:</gray> " + data.gem.style + " | <gray>Weakness:</gray> " + data.gem.weakness));
                 p.sendMessage(MINI.deserialize("<gray>Level:</gray> <yellow>" + data.level + "/5</yellow> | <gray>XP:</gray> <aqua>" + data.totalXp + "</aqua>"));
                 return true;
             }
             switch (args[0].toLowerCase()) {
-                case "stats" -> p.sendMessage(MINI.deserialize("<gold>Gem:</gold> " + data.gem.tag() + " <gray>| Lv.</gray><yellow>" + data.level + "</yellow> <gray>| XP:</gray> <aqua>" + data.totalXp + (data.level < 5 ? "/" + getThreshold(data.level + 1) : " (MAX)") + "</aqua>"));
+                case "stats" -> p.sendMessage(MINI.deserialize("<gold>Gem:</gold> " + gemTag(data.gem) + " <gray>| Lv.</gray><yellow>" + data.level + "</yellow> <gray>| XP:</gray> <aqua>" + data.totalXp + (data.level < 5 ? "/" + getThreshold(data.level + 1) : " (MAX)") + "</aqua>"));
                 case "abilities" -> {
                     p.sendMessage(MINI.deserialize("<gold>--- " + data.gem.displayName + " Abilities ---</gold>"));
                     p.sendMessage(MINI.deserialize("<aqua>Passive:</aqua> " + data.gem.passiveName + " - <gray>" + data.gem.passiveDesc + "</gray>"));
@@ -2859,104 +2876,105 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
     }
 
     public enum GemType {
-        EMBER("Ember", "Fire Master", "Damage & Fire Resistance", "Water-themed abilities", "#FF5511", Color.fromRGB(255, 85, 17), "\uD83D\uDD25",
+        EMBER("Ember", "Fire Master", "Damage & Fire Resistance", "Water-themed abilities", "#FF5511", Color.fromRGB(255, 85, 17), "\uE001", "\uD83D\uDD25",
             "Flame Body", "Reduces fire and lava damage automatically.",
             "Flame Spark", "Fire projectile that damages and ignites.", "Blazing Dash", "Dash leaving a flame trail.",
             "Flame Armor", "Protective flames burning attackers.", "Inferno Strike", "Fiery radial explosion.", "Phoenix Rebirth", "Phoenix form with flame burst."),
-        TIDE("Tide", "Ocean Master", "Control & Defence", "Long-range kiting", "#1E6BFF", Color.fromRGB(30, 107, 255), "\uD83C\uDF0A",
+        TIDE("Tide", "Ocean Master", "Control & Defence", "Long-range kiting", "#1E6BFF", Color.fromRGB(30, 107, 255), "\uE002", "\uD83C\uDF0A",
             "Water Soul", "Grants underwater breathing.",
             "Water Pulse", "Water bolt pushing foes away.", "Tidal Dash", "Water-powered dash.",
             "Ocean Shield", "Water barrier reducing damage.", "Tsunami Wave", "Advancing sweeping water wave.", "Ocean's Blessing", "Boosted swim, resistance & Tide attacks."),
-        GALE("Gale", "Wind Master", "Mobility & Displacement", "Lower direct defensive bulk", "#7BFF9A", Color.fromRGB(123, 255, 154), "\uD83C\uDF2A",
+        GALE("Gale", "Wind Master", "Mobility & Displacement", "Lower direct defensive bulk", "#7BFF9A", Color.fromRGB(123, 255, 154), "\uE003", "\uD83C\uDF2A",
             "Lightweight", "Reduces fall damage automatically.",
             "Wind Burst", "Cone blast pushing enemies back.", "Wind Dash", "Fast aerial dash.",
             "Air Shield", "Wind barrier cutting projectile damage.", "Cyclone Strike", "Moving pulling wind vortex.", "Sky Dominance", "Aerial mobility and boosted wind."),
-        TERRA("Terra", "Earth Master", "Defence & Ground Attacks", "Slower movement", "#7D522D", Color.fromRGB(125, 82, 45), "\uD83E\uDEA8",
+        TERRA("Terra", "Earth Master", "Defence & Ground Attacks", "Slower movement", "#7D522D", Color.fromRGB(125, 82, 45), "\uE004", "\uD83E\uDEA8",
             "Earth Skin", "Small passive damage reduction.",
             "Stone Pulse", "Ground shockwave damaging nearby foes.", "Earth Leap", "Upward burst with landing slam.",
             "Stone Armor", "Heavy earth protection.", "Earthquake", "Multi-pulse seismic tremor.", "Earth's Guardian", "Guardian state with stun pulses."),
-        FROST("Frost", "Ice Master", "Slowing & Area Control", "High-mobility escapes", "#66E0FF", Color.fromRGB(102, 224, 255), "\u2744",
+        FROST("Frost", "Ice Master", "Slowing & Area Control", "High-mobility escapes", "#66E0FF", Color.fromRGB(102, 224, 255), "\uE005", "\u2744",
             "Frozen Heart", "Protects against freezing.",
             "Ice Shard", "Chilling ice projectile.", "Frozen Dash", "Dash leaving an icy trail.",
             "Ice Armor", "Ice shell chilling attackers.", "Blizzard", "Slowing snowstorm zone.", "Absolute Zero", "Heavy frost control dome."),
-        VOLT("Volt", "Electricity Master", "Fast Attacks & Disruption", "Limited defensive sustain", "#FFE033", Color.fromRGB(255, 224, 51), "\u26A1",
+        VOLT("Volt", "Electricity Master", "Fast Attacks & Disruption", "Limited defensive sustain", "#FFE033", Color.fromRGB(255, 224, 51), "\uE006", "\u26A1",
             "Static Charge", "Periodic movement speed proc on hit.",
             "Electric Bolt", "Fast chaining lightning bolt.", "Lightning Dash", "Instant electrical blink.",
             "Electric Cage", "Electrified perimeter slowing foes.", "Thunderstorm", "Calls lightning onto marked area.", "Overload", "Boosts speed, haste, and Volt power."),
-        BLOOM("Bloom", "Flower Master", "Healing & Support", "Lower burst damage", "#FF77CC", Color.fromRGB(255, 119, 204), "\uD83C\uDF38",
+        BLOOM("Bloom", "Flower Master", "Healing & Support", "Lower burst damage", "#FF77CC", Color.fromRGB(255, 119, 204), "\uE007", "\uD83C\uDF38",
             "Natural Recovery", "Slow health recovery out of combat.",
             "Petal Burst", "3-petal spread attack.", "Nature Dash", "Dash granting brief regeneration.",
             "Bloom Shield", "Flower barrier that heals over time.", "Thorn Burst", "Radial burst weakening enemies.", "Eternal Bloom", "Healing sanctuary for you and allies."),
-        SHADOW("Shadow", "Darkness Master", "Stealth & Teleportation", "Brightly lit areas", "#7A2BE2", Color.fromRGB(122, 43, 226), "\uD83C\uDF11",
+        SHADOW("Shadow", "Darkness Master", "Stealth & Teleportation", "Brightly lit areas", "#7A2BE2", Color.fromRGB(122, 43, 226), "\uE008", "\uD83C\uDF11",
             "Shadow Affinity", "Speed bonus in dark surroundings.",
             "Shadow Bolt", "Dark projectile blinding targets.", "Shadow Step", "Short safe line-of-sight teleport.",
             "Dark Shield", "Shadow barrier with brief stealth.", "Nightfall", "Zone of darkness and slowness.", "Phantom Form", "Enhanced stealth, speed & protection."),
-        PRISM("Prism", "Light Master", "Ranged Attacks & Detection", "Needs good positioning", "#FFBBFF", Color.fromRGB(255, 187, 255), "\uD83C\uDF08",
+        PRISM("Prism", "Light Master", "Ranged Attacks & Detection", "Needs good positioning", "#FFBBFF", Color.fromRGB(255, 187, 255), "\uE009", "\uD83C\uDF08",
             "Light Sight", "Reveals nearby hostile mobs.",
             "Prism Beam", "Focused piercing light laser.", "Light Dash", "Flash dash blinding nearby foes.",
             "Crystal Shield", "Reflective light barrier.", "Rainbow Burst", "8-ray radial prism burst.", "Prismatic Barrier", "Protective dome revealing enemies."),
-        SOLAR("Solar", "Sun Master", "Daytime Combat", "Inactive passive at night", "#FFB700", Color.fromRGB(255, 183, 0), "\u2600",
+        SOLAR("Solar", "Sun Master", "Daytime Combat", "Inactive passive at night", "#FFB700", Color.fromRGB(255, 183, 0), "\uE00A", "\u2600",
             "Sun Blessing", "+5% speed and cooldown recovery by day.",
             "Sun Spark", "Explosive solar projectile.", "Solar Dash", "Radiant dash cleansing slows.",
             "Sun Armor", "Solar armor scorching attackers.", "Solar Flare", "Blinding solar burst.", "Supernova", "Massive solar ring blast & surge."),
-        LUNAR("Lunar", "Moon Master", "Nighttime Combat", "Inactive passive by day", "#A8C8FF", Color.fromRGB(168, 200, 255), "\uD83C\uDF19",
+        LUNAR("Lunar", "Moon Master", "Nighttime Combat", "Inactive passive by day", "#A8C8FF", Color.fromRGB(168, 200, 255), "\uE00B", "\uD83C\uDF19",
             "Moon Blessing", "+5% speed and cooldown recovery by night.",
             "Moon Bolt", "Lunar projectile highlighting targets.", "Moon Step", "Silent lunar teleport.",
             "Lunar Shield", "Cleansing moon barrier.", "Moonfall", "Delayed lunar strike at target.", "Eclipse", "Eclipse zone empowering lunar powers."),
-        STORM("Storm", "Storm Master", "Area Control", "Enemies leaving storm zones", "#4E78A0", Color.fromRGB(78, 120, 160), "\u26C8",
+        STORM("Storm", "Storm Master", "Area Control", "Enemies leaving storm zones", "#4E78A0", Color.fromRGB(78, 120, 160), "\uE00C", "\u26C8",
             "Storm Sense", "Detects nearby hostile mobs.",
             "Storm Pulse", "Electrical wind push.", "Storm Dash", "Dash knocking foes aside.",
             "Storm Guard", "Static barrier shocking attackers.", "Tempest", "Moving storm pulling enemies.", "Eye of the Storm", "Large storm arena boosting Storm."),
-        CRYSTAL("Crystal", "Crystal Master", "Defensive & Explosive", "Slower pursuit", "#8F5BFF", Color.fromRGB(143, 91, 255), "\uD83D\uDC8E",
+        CRYSTAL("Crystal", "Crystal Master", "Defensive & Explosive", "Slower pursuit", "#8F5BFF", Color.fromRGB(143, 91, 255), "\uE00D", "\uD83D\uDC8E",
             "Crystal Skin", "Small passive damage reduction.",
             "Crystal Shard", "High-velocity crystal shot.", "Crystal Dash", "Dash damaging enemies passed.",
             "Crystal Armor", "Shell granting absorption hearts.", "Crystal Explosion", "Delayed crystal burst.", "Diamond Fortress", "Temporary reversible crystal fortress."),
-        VENOM("Venom", "Poison Master", "Damage Over Time & Denial", "Status-immune targets", "#38D138", Color.fromRGB(56, 209, 56), "\u2620",
+        VENOM("Venom", "Poison Master", "Damage Over Time & Denial", "Status-immune targets", "#38D138", Color.fromRGB(56, 209, 56), "\uE00E", "\u2620",
             "Toxic Resistance", "Reduces harmful potion durations by 30%.",
             "Venom Bolt", "Poisoning toxic projectile.", "Toxic Dash", "Dash poisoning enemies near trail.",
             "Venom Guard", "Temporary immunity to harmful effects.", "Toxic Cloud", "Lingering poison cloud.", "Toxic Dominion", "Large poison & wither zone."),
-        SPIRIT("Spirit", "Soul Master", "Detection & Mobility", "Lower direct bulk", "#99FFF2", Color.fromRGB(153, 255, 242), "\uD83D\uDC7B",
+        SPIRIT("Spirit", "Soul Master", "Detection & Mobility", "Lower direct bulk", "#99FFF2", Color.fromRGB(153, 255, 242), "\uE00F", "\uD83D\uDC7B",
             "Soul Sense", "Detects nearby players within range.",
             "Spirit Orb", "Life-stealing soul projectile.", "Spirit Step", "Spectral teleport with speed boost.",
             "Soul Shield", "Protective spirit barrier.", "Soul Wave", "Wave damaging and revealing foes.", "Spirit Ascension", "Ascended speed, bulk & life-drain."),
-        METAL("Metal", "Metal Master", "Heavy Defence", "Lower mobility", "#C8D2DC", Color.fromRGB(200, 210, 220), "\u2692",
+        METAL("Metal", "Metal Master", "Heavy Defence", "Lower mobility", "#C8D2DC", Color.fromRGB(200, 210, 220), "\uE010", "\u2692",
             "Heavy Frame", "Reduces incoming knockback.",
             "Metal Shard", "Heavy armor-piercing shard.", "Iron Dash", "Heavy ram-dash with knockback.",
             "Steel Armor", "Heavy damage reduction.", "Metal Storm", "5-wave metal shard volley.", "Titanium Fortress", "Temporary reversible iron fortress."),
-        ECHO("Echo", "Sound Master", "Detection & Disruption", "Shorter range than Prism", "#3D66B8", Color.fromRGB(61, 102, 184), "\uD83D\uDD0A",
+        ECHO("Echo", "Sound Master", "Detection & Disruption", "Shorter range than Prism", "#3D66B8", Color.fromRGB(61, 102, 184), "\uE011", "\uD83D\uDD0A",
             "Sonar Sense", "Detects nearby moving entities.",
             "Sound Pulse", "Obstacle-piercing sound cone.", "Sonic Dash", "Sonic burst knocking foes back.",
             "Echo Shield", "Barrier chilling melee attackers.", "Sonic Boom", "Heavy sonic blast & knockback.", "Resonance", "Disrupting pulsing sonic field."),
-        AQUA("Aqua", "Bubble Master", "Underwater Mobility & Defence", "Weaker on dry land", "#2CE6FF", Color.fromRGB(44, 230, 255), "\uD83E\uDEE7",
+        AQUA("Aqua", "Bubble Master", "Underwater Mobility & Defence", "Weaker on dry land", "#2CE6FF", Color.fromRGB(44, 230, 255), "\uE012", "\uD83E\uDEE7",
             "Water Adaptation", "Improves swimming speed.",
             "Bubble Blast", "Lifting bubble projectile.", "Bubble Dash", "Protected bubble dash.",
             "Aqua Shield", "Bubble barrier restoring oxygen.", "Tidal Explosion", "Water burst boosted when wet.", "Abyssal Protection", "Deep-sea defense and swift swim."),
-        NATURE("Nature", "Forest Master", "Root Control & Area Defence", "Barren environments", "#228B22", Color.fromRGB(34, 139, 34), "\uD83C\uDF3F",
+        NATURE("Nature", "Forest Master", "Root Control & Area Defence", "Barren environments", "#228B22", Color.fromRGB(34, 139, 34), "\uE013", "\uD83C\uDF3F",
             "Green Heart", "Speed bonus on natural terrain.",
             "Leaf Blade", "Sharp magical leaf shot.", "Forest Dash", "Dash boosted on natural ground.",
             "Nature Shield", "Thorn-reflecting bark barrier.", "Root Burst", "Roots immobilizing nearby enemies.", "Forest Guardian", "Allied defense & regen sanctuary."),
-        COSMIC("Cosmic", "Space Master", "Gravity & Space Control", "Long cooldowns", "#B042FF", Color.fromRGB(176, 66, 255), "\uD83C\uDF0C",
+        COSMIC("Cosmic", "Space Master", "Gravity & Space Control", "Long cooldowns", "#B042FF", Color.fromRGB(176, 66, 255), "\uE014", "\uD83C\uDF0C",
             "Low Gravity", "Reduces fall damage automatically.",
             "Star Bolt", "Pulling starlight projectile.", "Gravity Dash", "Low-gravity dash with slow fall.",
             "Cosmic Shield", "Barrier absorbing fall damage.", "Meteor Pulse", "Calls down a meteor strike.", "Cosmic Singularity", "Black-hole vortex pulling enemies.");
 
-        final String displayName, title, style, weakness, hex, icon, passiveName, passiveDesc;
+        final String displayName, title, style, weakness, hex, fontIcon, emoji, passiveName, passiveDesc;
         final Color color;
         final String[] names, descs;
 
-        GemType(String displayName, String title, String style, String weakness, String hex, Color color, String icon,
+        GemType(String displayName, String title, String style, String weakness, String hex, Color color, String fontIcon, String emoji,
                 String passiveName, String passiveDesc,
                 String n1, String d1, String n2, String d2, String n3, String d3, String n4, String d4, String n5, String d5) {
             this.displayName = displayName; this.title = title; this.style = style; this.weakness = weakness;
-            this.hex = hex; this.color = color; this.icon = icon;
+            this.hex = hex; this.color = color; this.fontIcon = fontIcon; this.emoji = emoji;
             this.passiveName = passiveName; this.passiveDesc = passiveDesc;
             this.names = new String[]{n1, n2, n3, n4, n5};
             this.descs = new String[]{d1, d2, d3, d4, d5};
         }
 
+        String icon(boolean useCustom) { return useCustom ? fontIcon : emoji; }
+        String tag(boolean useCustom) { return "<white>" + icon(useCustom) + "</white> <" + hex + ">" + displayName + "</" + hex + ">"; }
         String getAbilityName(int slot) { return names[Math.clamp(slot - 1, 0, 4)]; }
         String getAbilityDesc(int slot) { return descs[Math.clamp(slot - 1, 0, 4)]; }
-        String tag() { return "<" + hex + ">" + icon + " " + displayName + "</" + hex + ">"; }
 
         static GemType fromInput(String in) {
             if (in == null) return null;
@@ -2964,4 +2982,4 @@ public final class GemSMP extends JavaPlugin implements Listener, PluginMessageL
             return null;
         }
     }
-                }
+                                 }
