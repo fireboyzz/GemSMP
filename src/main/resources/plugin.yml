@@ -6,6 +6,9 @@ authors:
   - GemSMP
 api-version: '26.3'
 
+libraries:
+  - org.xerial:sqlite-jdbc:3.49.1.0
+
 commands:
   gem:
     description: View your gem, stats, abilities, guidebook, or cast abilities
@@ -16,7 +19,7 @@ commands:
     usage: /gemlist
   gemadmin:
     description: Administrator commands for GemSMP
-    usage: /gemadmin <set|xp|level|reset|reload|info>
+    usage: /gemadmin <set|xp|level|reset|cooldowns|reload|info>
     permission: gemsmp.admin
 
 permissions:
